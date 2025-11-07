@@ -1,0 +1,305 @@
+/************************************************************
+* _config.gs (공용 엔트리 + 설정/헬퍼 + authorSync)
+* - 구조/트리거/시트 레이아웃/기능 변경 없음
+* - 안정성/가드/속도 보강만 수행
+************************************************************/
+// ✅ 레거시 호환용 전역 폴백
+if (typeof _config === 'undefined') var _config = {};
+/** onEdit: 기존 핸들러 순서 유지 */
+function onEdit(e) {
+try { attendanceHandler(e); } catch (err) { console.warn('attendanceHandler error', err); }
+try { altLeaveHandler(e); } catch (err) { console.warn('altLeaveHandler error', err); }
+try { holidayOccurHandler(e); } catch (err) { console.warn('holidayOccurHandler error', err); }
+try { onEditRelay(e); } catch (err) { console.warn('onEditRelay error', err); }
+try { authorSync_onEdit(e); } catch (err) { console.warn('authorSync_onEdit error', err); }
+}
+/** ===================== 공통 설정 / 헬퍼 ===================== */
+if (typeof ATT_CFG === 'undefined') var ATT_CFG = {};
+Object.assign(ATT_CFG, {
+SHEET_PREFIX: (ATT_CFG.SHEET_PREFIX || '근무현황'), // 근무현황_* / 근무현황_PT*
+FIRST_ROW: (ATT_CFG.FIRST_ROW || 30),
+COL_DATE: (ATT_CFG.COL_DATE || 2), // B
+COL_START: (ATT_CFG.COL_START || 5), // E
+COL_END: (ATT_CFG.COL_END || 8), // H
+COL_BREAK: (ATT_CFG.COL_BREAK || 11), // K
+COL_HOLIDAY: (ATT_CFG.COL_HOLIDAY || 14), // N (N:R 5칸)
+COL_HOLI_OCCUR: (ATT_CFG.COL_HOLI_OCCUR || 19), // S
+COL_LEAVE: (ATT_CFG.COL_LEAVE || 23), // W
+COL_TOTAL: (ATT_CFG.COL_TOTAL || 27), // AA
+LEAVE_COL_START: (ATT_CFG.LEAVE_COL_START || 23), // W
+LEAVE_COL_END: (ATT_CFG.LEAVE_COL_END || 26), // Z
+HEADER_YEAR_A1: (ATT_CFG.HEADER_YEAR_A1 || 'B5'),
+HEADER_MONTH_A1: (ATT_CFG.HEADER_MONTH_A1 || 'I5'),
+WEEK_START: (ATT_CFG.WEEK_START || 'MON'),
+// 공휴일에 금지되는 휴무 (W열)
+BLOCKED_RX: (ATT_CFG.BLOCKED_RX || /^(연차(\s*[\(\[（［]\s*반차\s*[\)\]）］])?|휴일대체|휴일\s*[\(\[（［]\s*반차\s*[\)\]）］])$/i),
+// S열 발생 종류: 주 2.0일 한도 포함/제외
+S_OCCUR_LIMIT_RX: (ATT_CFG.S_OCCUR_LIMIT_RX || /(대체\s*휴무\s*발생|대체\s*반차\s*발생)/i),
+S_OCCUR_UNLIMITED_RX: (ATT_CFG.S_OCCUR_UNLIMITED_RX || /휴일\s*대체\s*발생/i),
+POP_GUARD_SEC: (ATT_CFG.POP_GUARD_SEC || 3),
+HALF_MIN: (ATT_CFG.HALF_MIN || 4),
+FULL_DAY: (ATT_CFG.FULL_DAY || 8),
+// 직원명단 시트
+ROSTER_SHEET: (ATT_CFG.ROSTER_SHEET || '직원명단'),
+ROSTER_NAME_COL: (ATT_CFG.ROSTER_NAME_COL || 2), // B
+ROSTER_DAILY_COL: (ATT_CFG.ROSTER_DAILY_COL || 12), // L
+ROSTER_WEEKLY_COL: (ATT_CFG.ROSTER_WEEKLY_COL || 14), // N
+// 근무현황 시트에서 이름을 읽는 블록(F11:Q12)
+SHEET_NAME_RANGE: (ATT_CFG.SHEET_NAME_RANGE || { r:11, c:6, rows:2, cols:12 })
+});
+// ===== 대상 시트 판정
+function _isTargetSheet_(sh){
+var n = sh && sh.getName ? sh.getName() : '';
+if (!n) return false;
+if (n.indexOf(ATT_CFG.SHEET_PREFIX) === 0) return true; // 근무현황_*
+if (/^근무현황_PT/.test(n)) return true; // 근무현황_PT*
+return false;
+}
+// ===== 시트에서 이름 읽기 (F11:Q12)
+function _nameFromTimesheet_(sh){
+try{
+var nr = ATT_CFG.SHEET_NAME_RANGE;
+var vals = sh.getRange(nr.r, nr.c, nr.rows, nr.cols).getDisplayValues();
+var txt = vals.flat().join(' ').replace(/\s+/g, ' ').trim();
+return txt;
+}catch(_){ return ''; }
+}
+// ===== 공백 무시하고 시트 찾기
+function _getSheetByNameLoose_(ss, name){
+if (!ss || !name) return null;
+var want = String(name).replace(/\s+/g, "");
+var sheets = ss.getSheets();
+for (var i = 0; i < sheets.length; i++){
+var got = String(sheets[i].getName() || "").replace(/\s+/g, "");
+if (got === want) return sheets[i];
+}
+return null;
+}
+// ===== 직원명단에서 이름으로 행 찾기
+function _rosterRowByName_(ss, name){
+if (!name) return null;
+var rosterName = (ATT_CFG.ROSTER_SHEET || '직원명단');
+var sh = _getSheetByNameLoose_(ss, rosterName);
+if (!sh) return null;
+var last = sh.getLastRow();
+if (last < 7) return null;
+var names = sh.getRange(7, ATT_CFG.ROSTER_NAME_COL, last - 6, 1).getDisplayValues().flat();
+var norm = function(s){ return String(s||'').replace(/\s+/g,' ').trim(); };
+var target = norm(name);
+for (var i = 0; i < names.length; i++){
+if (norm(names[i]) === target){
+return { row: 7 + i, sheet: sh };
+}
+}
+return null;
+}
+// ===== 직원명단에서 주/일 근로시간 읽기
+function _weeklyHoursByName_(ss, name){
+var info = _rosterRowByName_(ss, name);
+if (!info) return null;
+var v = info.sheet.getRange(info.row, ATT_CFG.ROSTER_WEEKLY_COL).getDisplayValue();
+var n = parseFloat(String(v).replace(/[^\d.]/g, ''));
+return isNaN(n) ? null : n;
+}
+function _dailyHoursByName_(ss, name){
+var info = _rosterRowByName_(ss, name);
+if (!info) return null;
+var v = info.sheet.getRange(info.row, ATT_CFG.ROSTER_DAILY_COL).getDisplayValue();
+var n = parseFloat(String(v).replace(/[^\d.]/g, ''));
+return isNaN(n) ? null : n;
+}
+// ===== 표준 일근로시간(없으면 8h)
+function _stdDailyHours_(sh) {
+try {
+var ss = sh.getParent();
+var emp = _nameFromTimesheet_(sh);
+if (!emp) return 8;
+var d = _dailyHoursByName_(ss, emp);
+if (d && isFinite(d) && d > 0) return d;
+return 8;
+} catch(_) { return 8; }
+}
+// ===== 이 시트의 풀데이/반차 기준
+function _fullDayHoursForSheet_(sh) { return _stdDailyHours_(sh); }
+function _halfMinHoursForSheet_(sh) {
+var daily = _stdDailyHours_(sh);
+var half = daily / 2;
+if (half < 2) half = 2;
+return half;
+}
+// ===== 주 15h 미만 여부(직원명단 기준)
+function _isUnder15hBySheet_(sh) {
+try {
+var ss = sh.getParent();
+var emp = _nameFromTimesheet_(sh);
+if (!emp) return false;
+var wk = _weeklyHoursByName_(ss, emp);
+if (!wk || !isFinite(wk)) return false;
+return wk < 15;
+} catch(_) { return false; }
+}
+// ===== 시간 읽기 유틸(HH:MM → h)
+function _readHoursAsNumber(v) {
+if (v === '' || v == null) return 0;
+if (typeof v === 'number') return v;
+v = String(v).trim();
+if (v === '') return 0;
+var m = /^(\d{1,2}):(\d{2})$/.exec(v);
+if (m) {
+var h = parseInt(m[1],10);
+var mi = parseInt(m[2],10);
+return h + (mi/60);
+}
+var f = parseFloat(v);
+return isNaN(f) ? 0 : f;
+}
+// ===== AA 우선, 없으면 출/퇴/휴게로 계산
+function _hoursAAorCalc_(sh, row) {
+var aa = sh.getRange(row, ATT_CFG.COL_TOTAL).getValue();
+if (aa) return _readHoursAsNumber(aa);
+var st = sh.getRange(row, ATT_CFG.COL_START).getDisplayValue();
+var ed = sh.getRange(row, ATT_CFG.COL_END).getDisplayValue();
+var br = sh.getRange(row, ATT_CFG.COL_BREAK).getDisplayValue();
+var hSt = _readHoursAsNumber(st);
+var hEd = _readHoursAsNumber(ed);
+var hBr = _readHoursAsNumber(br);
+var work = hEd - hSt - hBr;
+return work > 0 ? work : 0;
+}
+// ===== 공휴일 판정(N:R 5칸 중 하나라도 값)
+function _isHolidayRow_(sh, row) {
+try {
+var arr = sh.getRange(row, ATT_CFG.COL_HOLIDAY, 1, 5).getDisplayValues()[0];
+return arr.some(function(v){ return String(v||'').trim().length > 0; });
+} catch(_) { return false; }
+}
+/************************************************************
+* ===== 작성자/최종수정일 자동 기록 (authorSync) =====
+* - 근무현황_ / 근무현황_PT 모두 동작
+************************************************************/
+const AUTHOR_SYNC_AUTHOR_RANGE = "E61:J62"; // 작성자
+const AUTHOR_SYNC_MOD_RANGE = "N61:V62"; // 최종수정일
+const AUTHOR_SYNC_PROP_NAME = "WORKSHEET_AUTHOR_NAME";
+const AUTHOR_SYNC_PROP_MAIL = "WORKSHEET_AUTHOR_EMAIL";
+const AUTHOR_SYNC_MIN_ROWS = 62;
+const AUTHOR_SYNC_MIN_COLS = 22;
+function authorSync_onEdit(e) {
+if (!e || !e.range || !e.range.getSheet) return;
+const sh = e.range.getSheet();
+if (!_isTargetSheet_(sh)) return;
+const userEmail = (Session.getActiveUser && Session.getActiveUser().getEmail) ? (Session.getActiveUser().getEmail() || "") : "";
+authorSync_handle_(sh, userEmail);
+}
+function authorSync_handle_(sh, userEmail) {
+const ss = sh.getParent();
+const props = PropertiesService.getDocumentProperties();
+const guessedName = userEmail ? userEmail.split("@")[0] : "";
+const savedAuthor = props.getProperty(AUTHOR_SYNC_PROP_NAME) || "";
+const savedMail = props.getProperty(AUTHOR_SYNC_PROP_MAIL) || "";
+authorSync_ensureSheetSize_(sh);
+const authorRange = sh.getRange(AUTHOR_SYNC_AUTHOR_RANGE);
+const curAuthor = String(authorRange.getDisplayValue() || "").trim();
+// 0) 문서에 이름이 있고 시트엔 없으면 뿌리고 전파
+if (!curAuthor && savedAuthor) {
+authorRange.setValue(savedAuthor);
+authorSync_format_(authorRange);
+authorSync_writeTime_(sh);
+authorSync_spreadToAll_(ss, savedAuthor);
+return;
+}
+// 1) 문서/시트 모두 없음 → 최초 입력 요청
+if (!curAuthor && !savedAuthor) {
+const ui = SpreadsheetApp.getUi();
+const res = ui.prompt(
+"근무현황 작성자 입력",
+"이 시트를 작성한 사람의 이름을 입력해 주세요.\n(예: 차은우/임영웅/강원영)",
+ui.ButtonSet.OK_CANCEL
+);
+if (res.getSelectedButton() !== ui.Button.OK) {
+authorSync_writeTime_(sh);
+return;
+}
+const newName = res.getResponseText().trim() || guessedName || "관리자";
+authorRange.setValue(newName);
+authorSync_format_(authorRange);
+authorSync_writeTime_(sh);
+props.setProperty(AUTHOR_SYNC_PROP_NAME, newName);
+if (userEmail) props.setProperty(AUTHOR_SYNC_PROP_MAIL, userEmail);
+authorSync_spreadToAll_(ss, newName);
+return;
+}
+// 2) 같은 계정이 수정 → 시간만 갱신
+if (savedMail && userEmail && savedMail === userEmail) {
+authorSync_writeTime_(sh);
+authorSync_format_(authorRange);
+authorSync_format_(sh.getRange(AUTHOR_SYNC_MOD_RANGE));
+return;
+}
+// 3) 다른 계정 수정 → 바꿀지 물어봄
+if (userEmail && savedMail && savedMail !== userEmail) {
+const ui = SpreadsheetApp.getUi();
+const ask = ui.alert(
+"다른 아이디로 접속되어 있습니다",
+"이 시트의 작성자가 '" + savedAuthor + "'으로 저장돼 있습니다.\n현재 계정으로 작성자를 변경할까요?",
+ui.ButtonSet.YES_NO
+);
+if (ask === ui.Button.YES) {
+const nameRes = ui.prompt("새 작성자 이름 입력", "표시할 이름을 적어주세요.", ui.ButtonSet.OK_CANCEL);
+if (nameRes.getSelectedButton() === ui.Button.OK) {
+const newName = nameRes.getResponseText().trim() || guessedName || "관리자";
+authorRange.setValue(newName);
+authorSync_format_(authorRange);
+authorSync_writeTime_(sh);
+props.setProperty(AUTHOR_SYNC_PROP_NAME, newName);
+if (userEmail) props.setProperty(AUTHOR_SYNC_PROP_MAIL, userEmail);
+authorSync_spreadToAll_(ss, newName);
+return;
+}
+}
+}
+// 4) 기본: 시간만
+authorSync_writeTime_(sh);
+authorSync_format_(authorRange);
+authorSync_format_(sh.getRange(AUTHOR_SYNC_MOD_RANGE));
+}
+function authorSync_writeTime_(sh) {
+authorSync_ensureSheetSize_(sh);
+const r = sh.getRange(AUTHOR_SYNC_MOD_RANGE);
+const now= new Date();
+const tz = Session.getScriptTimeZone() || "Asia/Seoul";
+const txt= Utilities.formatDate(now, tz, "yyyy-MM-dd a hh시 mm분");
+r.setValue(txt);
+authorSync_format_(r);
+}
+function authorSync_format_(range) {
+range
+.setHorizontalAlignment("center")
+.setVerticalAlignment("middle")
+.setFontWeight("bold")
+.setFontSize(10);
+}
+function authorSync_spreadToAll_(ss, authorName) {
+const sheets = ss.getSheets();
+sheets.forEach(function(sh) {
+try {
+if (!_isTargetSheet_(sh)) return;
+authorSync_ensureSheetSize_(sh);
+const r = sh.getRange(AUTHOR_SYNC_AUTHOR_RANGE);
+r.setValue(authorName);
+authorSync_format_(r);
+authorSync_writeTime_(sh);
+} catch (err) {
+console.warn("authorSync spread error:", sh.getName(), err);
+}
+});
+}
+function authorSync_ensureSheetSize_(sh) {
+const maxRows = sh.getMaxRows();
+const maxCols = sh.getMaxColumns();
+if (maxRows < AUTHOR_SYNC_MIN_ROWS) sh.insertRowsAfter(maxRows, AUTHOR_SYNC_MIN_ROWS - maxRows);
+if (maxCols < AUTHOR_SYNC_MIN_COLS) sh.insertColumnsAfter(maxCols, AUTHOR_SYNC_MIN_COLS - maxCols);
+}
+/** ---------- 레거시 트리거 호환 브릿지(동작 없음) ---------- */
+function employeeMain_offsheetBridge_(e) {
+return; // 의도적 no-op
+}

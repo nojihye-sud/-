@@ -1,0 +1,191 @@
+/** ===========================
+* auth_setup_ui.gs ✅ (권한 승인 + 트리거 설치 마법사 · 최종본)
+* - onOpen 시 자동 점검: 트리거 미설치/권한 미승인 → 마법사 표시
+* - 메뉴에서 수동 실행도 가능
+* - Drive/Calendar 권한 자동 승인 유도
+* - triggers_setup.gs와 연동
+* =========================== */
+
+const SYSTEM_NAME = "근무현황관리_SYSTEM";
+
+/** onOpen에서 호출: 조건 충족 시 마법사 표시 */
+function showAuthAndInstallWizardOnOpen_() {
+try {
+if (_isAllFinalTriggersInstalled_()) return; // 이미 완벽 → 조용히 종료
+} catch (_) {}
+_openAuthWizardDialog_("트리거 미설치 또는 권한 미승인 상태로 보입니다.");
+}
+
+/** 메뉴에서 수동 실행용 */
+function showAuthAndInstallWizard_() {
+_openAuthWizardDialog_("권한 승인 및 트리거 설치를 진행합니다.");
+}
+
+/** HTML 다이얼로그 생성 & 표시 */
+function _openAuthWizardDialog_(reason) {
+var html = HtmlService.createHtmlOutput(_authWizardHtml_(reason))
+.setWidth(520).setHeight(620);
+SpreadsheetApp.getUi().showModalDialog(html, "권한 승인 및 트리거 설치");
+}
+
+/** 클라이언트에서 호출: 권한 강제 트리거용 ‘핑’ */
+function doAuthorizationPing() {
+var ss = SpreadsheetApp.getActive();
+var fileId = ss.getId();
+var f = DriveApp.getFileById(fileId);
+var url = f.getUrl();
+try { CalendarApp.getDefaultCalendar().getName(); } catch (_) {}
+return { ok: true, fileUrl: url, email: Session.getActiveUser().getEmail() };
+}
+
+/** 클라이언트에서 호출: 트리거 설치 실행 */
+function installTriggersFromDialog_() {
+if (typeof installAllFinalTriggers !== "function") {
+throw new Error("installAllFinalTriggers()를 찾을 수 없습니다. (triggers_setup.gs 확인)");
+}
+installAllFinalTriggers();
+return _safeTriggerStateText_();
+}
+
+/** 설치 완료 안내 */
+function showFinalOkAlert_(msg) {
+SpreadsheetApp.getUi().alert("✅ 완료", msg, SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+/** ===== 트리거 상태 요약 ===== */
+function _safeGetTriggerSummary_() {
+var summary = { hasSyncOnOpen:false, onEdit:new Set(), timeBased:new Set() };
+try {
+ScriptApp.getProjectTriggers().forEach(function(t){
+var fn = t.getHandlerFunction();
+var typ = t.getEventType && t.getEventType();
+if (typ === ScriptApp.EventType.ON_OPEN && fn === "syncHolidays") summary.hasSyncOnOpen = true;
+else if (typ === ScriptApp.EventType.ON_EDIT) summary.onEdit.add(fn);
+else if (typ === ScriptApp.EventType.TIME_BASED) summary.timeBased.add(fn);
+});
+} catch(_){ }
+return summary;
+}
+
+function _safeTriggerStateText_() {
+var s = _safeGetTriggerSummary_();
+function list(set){ return Array.from(set).sort().join(", ") || "(없음)"; }
+return [
+"• onOpen: " + (s.hasSyncOnOpen ? "syncHolidays ✅" : "없음 ❌"),
+"• onEdit: " + list(s.onEdit),
+"• timeBased: " + list(s.timeBased)
+].join("\n");
+}
+
+/** ===== 최종 설치 여부 판정 ===== */
+function _isAllFinalTriggersInstalled_() {
+var needOnEdit = [
+"onEditRelay",
+"attendanceHandler",
+"altLeaveHandler",
+"holidayOccurHandler",
+"employeeMain_onEditHandler"
+// ⛔️ 레거시 employeeMain_offsheetBridge_ 제외
+];
+var s = _safeGetTriggerSummary_();
+var hasAllOnEdit = needOnEdit.every(fn => s.onEdit.has(fn));
+var hasProtectVariant = (s.onEdit.has("protectTimesheet_onEdit") || s.timeBased.has("protectTimesheet_batchApply_"));
+return (s.hasSyncOnOpen && hasAllOnEdit && hasProtectVariant);
+}
+
+/** ===== HTML 마법사 ===== */
+function _authWizardHtml_(reason) {
+return `
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body { font-family:Pretendard,Apple SD Gothic Neo,Roboto,Arial,sans-serif;margin:18px; }
+h1 { font-size:18px;margin:0 0 10px; }
+.reason { color:#374151;background:#F3F4F6;padding:12px;border-radius:8px;margin-bottom:14px;white-space:pre-wrap; }
+.step { border:1px solid #E5E7EB;border-radius:12px;padding:14px;margin:10px 0; }
+.step h2 { font-size:14px;margin:0 0 8px; }
+.small { color:#6B7280;font-size:12px; }
+button { padding:8px 12px;border-radius:10px;border:1px solid #D1D5DB;background:#fff;cursor:pointer; }
+button.primary { border-color:#2563EB;background:#2563EB;color:#fff; }
+button[disabled] { opacity:.5;cursor:not-allowed; }
+.ok { color:#16A34A;font-weight:600; }
+.warn { color:#DC2626; }
+.row { display:flex;gap:8px;align-items:center; }
+pre { background:#F9FAFB;padding:10px;border-radius:8px;white-space:pre-wrap;max-height:220px;overflow:auto; }
+</style>
+</head>
+<body>
+<h1>권한 승인 & 트리거 설치</h1>
+<div class="reason">\${reason || ""}</div>
+<div class="step" id="s1">
+<h2>1) 승인 필요 안내</h2>
+<div class="small">
+아래 버튼을 누르면 <b>Google 계정 권한</b> 요청 창이 열립니다.<br>
+<b>모두 선택</b> → <b>확인</b>을 눌러 승인해 주세요.<br><br>
+승인 대상: 스프레드시트, Drive(복제/보호), Calendar(공휴일 동기화)
+</div>
+<div style="margin-top:10px">
+<button id="btnAuth" class="primary" onclick="doAuth()">권한 승인하기</button>
+<span id="s1Status" class="small"></span>
+</div>
+</div>
+<div class="step" id="s2">
+<h2>2) 트리거 설치</h2>
+<div class="small">승인이 완료되면 자동으로 트리거 설치를 진행합니다.</div>
+<div style="margin-top:10px">
+<button id="btnTrig" disabled>트리거 설치 진행중…</button>
+<span id="s2Status" class="small"></span>
+</div>
+</div>
+<div class="step" id="s3">
+<h2>3) 완료</h2>
+<div class="small">설치 결과는 아래에 표시됩니다.</div>
+<pre id="result"></pre>
+<div class="row">
+<button id="btnClose" disabled onclick="finish()">닫기</button>
+<span id="s3Status" class="small"></span>
+</div>
+</div>
+<script>
+const btnAuth=document.getElementById('btnAuth');
+const btnClose=document.getElementById('btnClose');
+const s1Status=document.getElementById('s1Status');
+const s2Status=document.getElementById('s2Status');
+const s3Status=document.getElementById('s3Status');
+const resultEl=document.getElementById('result');
+function doAuth(){
+s1Status.textContent="권한창을 여는 중… (승인 후 자동 진행)";
+btnAuth.disabled=true;
+google.script.run
+.withSuccessHandler(res=>{
+s1Status.innerHTML="<span class='ok'>권한 승인 확인 완료</span>";
+s2Status.textContent="트리거 설치 중…";
+google.script.run
+.withSuccessHandler(summary=>{
+resultEl.textContent=summary;
+s2Status.innerHTML="<span class='ok'>트리거 설치 완료</span>";
+s3Status.innerHTML="<span class='ok'>이제부터 파일을 정상적으로 사용할 수 있습니다.</span>";
+btnClose.disabled=false;
+})
+.withFailureHandler(err=>{
+s2Status.innerHTML="<span class='warn'>트리거 설치 실패: "+(err&&err.message||err)+"</span>";
+btnClose.disabled=false;
+})
+.installTriggersFromDialog_();
+})
+.withFailureHandler(err=>{
+s1Status.innerHTML="<span class='warn'>권한 승인 실패: "+(err&&err.message||err)+"</span>";
+btnAuth.disabled=false;
+})
+.doAuthorizationPing();
+}
+function finish(){
+google.script.run.showFinalOkAlert_("정상 작동합니다. 이제부터 파일을 이용할 수 있습니다. ✅");
+google.script.host.close();
+}
+</script>
+</body>
+</html>`;
+}

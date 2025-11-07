@@ -1,0 +1,9 @@
+/************************************************************
+ * system_onOpen_master.gs ✅ (메뉴 표시 + 가벼운 트리거 점검)
+ * - 시트 열릴 때 상단 메뉴 생성
+ * - 트리거 미설치 시 간단 Yes/No 가드만 표시(마법사 없음)
+ ************************************************************/
+function onOpen() {
+  try { registerSystemMenu_(); } catch (e) { Logger.log('registerSystemMenu_ error: ' + e); }
+  try { promptTriggerInstallOnOpen_(); } catch (e) { Logger.log('promptTriggerInstallOnOpen_ error: ' + e); }
+}

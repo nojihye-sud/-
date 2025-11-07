@@ -1,0 +1,115 @@
+/*******************************************************
+ * triggers_guard.gs  ✅ (트리거 점검 및 자동 설치 가드 - 완성판)
+ * - onOpen 시 트리거 정상여부 자동 검사
+ * - 누락되었으면 간단 Yes/No 가드로 설치 안내
+ *******************************************************/
+
+function isAllFinalTriggersInstalled_() {
+  try { return _isAllFinalTriggersInstalled_(); } catch (_) { return false; }
+}
+
+function promptTriggerInstallOnOpen_() {
+  const ui = SpreadsheetApp.getUi();
+  try {
+    if (isAllFinalTriggersInstalled_()) return;
+    const ans = ui.alert(
+      "⚙️ 트리거 미설치",
+      "이 문서는 자동화 트리거가 설치되어야 정상 작동합니다.\n\n지금 바로 트리거를 설치하시겠습니까?",
+      ui.ButtonSet.YES_NO
+    );
+    if (ans === ui.Button.YES) {
+      if (typeof installAllFinalTriggers === "function") {
+        installAllFinalTriggers();
+        const msg = (typeof triggerSummaryText_ === "function")
+          ? triggerSummaryText_()
+          : "트리거 설치 완료 ✅";
+        ui.alert("✅ 완료", msg, ui.ButtonSet.OK);
+      } else {
+        ui.alert("⚠️ 오류", "installAllFinalTriggers()를 찾을 수 없습니다.", ui.ButtonSet.OK);
+      }
+    }
+  } catch (err) {
+    Logger.log("Trigger guard error: " + err);
+  }
+}
+
+/** 현재 파일에 필요한 트리거들이 모두 설치됐는지 검사 */
+function _isAllFinalTriggersInstalled_() {
+  const ss = SpreadsheetApp.getActive();
+  const fileId = ss.getId();
+  const trigs = ScriptApp.getProjectTriggers();
+  let hasOpen = trigs.some(t =>
+    t.getEventType && t.getEventType() === ScriptApp.EventType.ON_OPEN &&
+    t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays" &&
+    t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+  );
+  const required = [
+    "onEditRelay",
+    "attendanceHandler",
+    "altLeaveHandler",
+    "holidayOccurHandler",
+    "employeeMain_onEditHandler"
+  ].filter(fn => typeof this[fn] === "function");
+  const presentEditFns = new Set(
+    trigs
+      .filter(t =>
+        t.getEventType && t.getEventType() === ScriptApp.EventType.ON_EDIT &&
+        t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+      )
+      .map(t => t.getHandlerFunction && t.getHandlerFunction())
+  );
+  const editAllPresent = required.every(fn => presentEditFns.has(fn));
+  let needProtect  = (typeof protectTimesheet_onEdit === "function");
+  let hasProtect  = needProtect
+    ? trigs.some(t =>
+        t.getEventType && t.getEventType() === ScriptApp.EventType.ON_EDIT &&
+        t.getHandlerFunction && t.getHandlerFunction() === "protectTimesheet_onEdit" &&
+        t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+      )
+    : true;
+  return hasOpen && editAllPresent && hasProtect;
+}
+
+/** 설치상황 요약 */
+function triggerSummaryText_() {
+  const ss    = SpreadsheetApp.getActive();
+  const fileId = ss.getId();
+  const trigs = ScriptApp.getProjectTriggers();
+  const lines = [];
+  const hasOpen = trigs.some(t =>
+    t.getEventType && t.getEventType() === ScriptApp.EventType.ON_OPEN &&
+    t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays" &&
+    t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+  );
+  const wantOpen = (typeof syncHolidays === "function");
+  lines.push(`onOpen → syncHolidays: ${wantOpen ? (hasOpen ? "✅ 설치됨" : "❌ 없음") : "— (함수없음/불필요)"}`);
+  lines.push("\nonEdit 필수 함수:");
+  [
+    "onEditRelay",
+    "attendanceHandler",
+    "altLeaveHandler",
+    "holidayOccurHandler",
+    "employeeMain_onEditHandler"
+  ].forEach(fn => {
+    const want = (typeof this[fn] === "function");
+    const has = trigs.some(t =>
+      t.getEventType && t.getEventType() === ScriptApp.EventType.ON_EDIT &&
+      t.getHandlerFunction && t.getHandlerFunction() === fn &&
+      t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+    );
+    lines.push(`  • ${fn}: ${want ? (has ? "✅ 설치됨" : "❌ 없음") : "— (함수없음/불필요)"}`);
+  });
+  const wantProtect = (typeof protectTimesheet_onEdit === "function");
+  const hasProtect = trigs.some(t =>
+    t.getEventType && t.getEventType() === ScriptApp.EventType.ON_EDIT &&
+    t.getHandlerFunction && t.getHandlerFunction() === "protectTimesheet_onEdit" &&
+    t.getTriggerSourceId && t.getTriggerSourceId() === fileId
+  );
+  lines.push(`\nonEdit → protectTimesheet_onEdit: ${wantProtect ? (hasProtect ? "✅ 설치됨" : "❌ 없음") : "— (함수없음/불필요)"}`);
+  const hasDaily = trigs.some(t =>
+    t.getEventType && t.getEventType() === ScriptApp.EventType.TIME_BASED &&
+    t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays"
+  );
+  lines.push(`\n매일 03시 공휴일 동기화(syncHolidays): ${hasDaily ? "✅ 설치됨" : "❌ 없음"}`);
+  return lines.join("\n");
+}

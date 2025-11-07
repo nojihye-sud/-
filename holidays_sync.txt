@@ -1,0 +1,62 @@
+
+
+/************************************************************
+* 공휴일 동기화 (시간기반 & onOpen 수동) - 안정형
+* - 시트: "공휴일"
+* - A: 날짜, B: 공휴일명, C: 근무현황 적용(체크=미적용), D: 비고
+* - 올해 1/1 ~ 내년 12/31 범위를 유지
+************************************************************/
+
+const HOLI_SHEET_NAME = "공휴일";
+const HOLI_FIRST_ROW = 5;
+const HCOL_DATE = 1; // A
+const HCOL_TITLE = 2; // B
+const HCOL_APPLY = 3; // C
+const HCOL_NOTE = 4; // D
+
+// 프로젝트별 달라도 무해 (동작 유지용 기본값)
+const KOREA_HOL_CAL_ID = "ko.south_korea#holiday@group.v.calendar.google.com";
+const TZ = Session.getScriptTimeZone() || "Asia/Seoul";
+
+/** onOpen 메뉴/트리거에서 호출 */
+function syncHolidays() {
+try {
+const sh = SpreadsheetApp.getActive().getSheetByName(HOLI_SHEET_NAME);
+if (!sh) return;
+
+// 유지 범위: 올해 1/1 ~ 내년 12/31
+const now = new Date();
+const start = new Date(now.getFullYear(), 0, 1);
+const end = new Date(now.getFullYear() + 1, 11, 31);
+const cal = CalendarApp.getCalendarById(KOREA_HOL_CAL_ID);
+const events = cal.getEvents(start, end);
+
+// 기존 체크/비고 보존
+const last = sh.getLastRow();
+const old = last >= HOLI_FIRST_ROW ? sh.getRange(HOLI_FIRST_ROW, 1, last - HOLI_FIRST_ROW + 1, 4).getValues() : [];
+const keep = {};
+old.forEach(r => { keep[Utilities.formatDate(r[0], TZ, "yyyy-MM-dd")] = [r[2], r[3]]; });
+
+// 신규 데이터
+const rows = [];
+events.forEach(ev => {
+const d = ev.getAllDayStartDate();
+if (!d) return;
+const key = Utilities.formatDate(d, TZ, "yyyy-MM-dd");
+const kept = keep[key] || [false, ""];
+rows.push([d, ev.getTitle(), kept[0], kept[1]]);
+});
+
+// 정렬
+rows.sort((a,b)=> a[0].getTime() - b[0].getTime());
+
+// 쓰기
+if (last >= HOLI_FIRST_ROW) sh.getRange(HOLI_FIRST_ROW, 1, last - HOLI_FIRST_ROW + 1, 4).clearContent();
+if (rows.length) {
+sh.getRange(HOLI_FIRST_ROW, 1, rows.length, 4).setValues(rows);
+sh.getRange(HOLI_FIRST_ROW, 1, rows.length, 1).setNumberFormat("yyyy-mm-dd");
+}
+} catch (err) {
+console.warn('syncHolidays error', err);
+}
+}

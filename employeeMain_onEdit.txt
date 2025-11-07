@@ -1,0 +1,575 @@
+/********************************************************************
+ * employeeMain_onEdit.gs  ✅ (2025-11-07 통합 최적화본)
+ * - 기능 유지: 구조/트리거/서식/규칙은 기존 그대로, 성능·안정성만 보완
+ * - 통합: vFinal_Speed(신규) + v3.2(초기)에서 빠른 루틴/캐시/토스트 쿨타임 아이디어 흡수
+ *
+ * 핵심 개선
+ * 1) 유효성 규칙 캐시(_DV) 도입 → setDataValidation 빌드 비용 대폭 절감
+ * 2) 이름열 멀티 붙여넣기 초고속 루트(applyTemplatesBulk_) 추가 → 템플릿/드롭다운 일괄 적용
+ * 3) onEdit 분기 정돈 + 대량 편집 경로에서 setValues/서식/검증을 블록 처리
+ * 4) 보건증 만료/계약 만료 D-50 하이라이트 및 알림(기존 유지) + 토스트 중복 억제 로직 보완
+ * 5) 타이포/오탈자 수정: employeeMain_dailyRefresh()의 SHEET_NAME 오타 수정
+ *
+ * 정책/기능(변경 없음)
+ * - G만 있고 H 비었으면 → H=G+1년 자동(수동값 존중, 날짜 포맷 고정)
+ * - H 컬럼 Date 타입 고정(D-50 조건부서식 반응 보장)
+ * - "👥 직원명단" onOpen 메뉴 제거(요청 반영)
+ * - 퇴사자 등록 연동: 체크 시 오프시트 복사, 해제 시 오프시트에서 삭제 후보 탐색 후 제거
+ * - 이름 삭제 시: 수동 데이터 유무 판단 → 행 초기화/유지
+ * - AA열 상태 메시지: 입사기념일/근속표시/퇴사자 안내 문구
+ ********************************************************************/
+
+/********************** 시트/행 설정 **********************/
+const SHEET_NAME       = "직원명단";
+const FIRST_DATA_ROW   = 7;
+
+/********************** 열 정의 **********************/
+const NO_COL = 1;
+const NAME_COL = 2;
+const PHONE_COL = 3;
+const JOIN_COL = 4;
+const DEPT_COL = 5;
+const TITLE_COL = 6;
+const H_ISSUE_COL = 7;   // G: 보건증 발급일
+const H_EXP_COL = 8;     // H: 보건증 만료일
+const DUR_COL = 9;
+const WAGE_COL = 10;
+const DAYS_PER_WEEK_COL = 11;
+const DAILY_HOURS_COL = 12;
+const BREAK_COL = 13;
+const WEEKLY_HOURS_COL = 14;
+const C_START_COL = 15;
+const C_END_COL = 16;
+const C_TYPE_COL = 17;
+const C_SIGN_COL = 18;
+const OFF_FLAG_COL = 19;
+const TEMPLATE_MARK_COL = 20; // T
+const STATUS_MSG_COL = 27;    // AA
+const LAST_COL = STATUS_MSG_COL;
+
+/********************** 퇴사자 시트 **********************/
+const OFFSHEET_NAME = "퇴사자 등록";
+const OFF_FIRST_ROW = 7;
+const OFF_NO_COL = 1;
+const OFF_NAME_COL = 2;
+const OFF_PHONE_COL = 3;
+const OFF_JOIN_COL = 4;
+const OFF_TDATE_COL = 5;   // E: 퇴사일
+const OFF_DEPT_COL = 6;
+const OFF_TITLE_COL = 7;
+const OFF_DUR_COL = 8;     // H: 근무기간
+const OFF_WAGE_COL = 9;
+const OFF_DAYS_COL = 10;
+const OFF_DAILY_COL = 11;
+const OFF_BREAK_COL = 12;
+const OFF_WEEKLY_COL = 13;
+const OFF_C_START_COL = 14;
+const OFF_C_END_COL = 15;  // 계약마감일 ("무기한" 허용)
+const OFF_C_TYPE_COL = 16;
+const OFF_C_SIGN_COL = 17;
+const OFF_STATUS_COL = 18;
+
+/********************** 색상/스타일 **********************/
+const COLOR_GRAY = "#9AA0A6";
+const COLOR_BLACK = "#000000";
+const DEFAULT_BG_COLOR = "#ffffff";
+const ENTERED_FONT = 9;
+const PH_FONT = 8;
+
+// D-50 단계 배경
+const D50_BG_TIER1   = "#fff8e1"; // 50~31
+const D50_BG_TIER2   = "#ffecb3"; // 30~15
+const D50_BG_TIER3   = "#ffe082"; // 14~8
+const D50_BG_TIER4   = "#ffd54f"; // 7~2
+const D50_BG_TIER5   = "#ffca28"; // 1~0
+const D50_BG_OVERDUE = "#ffab91"; // 지난 후
+
+/********************** 플레이스홀더/드롭다운 **********************/
+const PH = {
+  PHONE:"000-0000-0000",
+  JOIN:"더블클릭 날짜 선택",
+  DEPT:"소속 근무지 선택",
+  TITLE:"직급 선택",
+  HISSUE:"더블클릭 날짜 선택",
+  HEXP:"1년자동생성됨",
+  DUR:"자동생성됨",
+  WAGE:"시급(숫자)",
+  WAGE_NA:"미포함",
+  DAYS:"주근무일 (예: 주 5일)",
+  DAILY:"일 근로시간 입력",
+  BREAK:"자동계산",
+  WEEKLY:"자동계산",
+  CSTART:"더블클릭 날짜 선택",
+  CEND:"더블클릭 날짜 선택",
+  CTYPE:"계약형태 선택",
+  CSIGN:"진행사항 선택",
+  STATUS:"상태 메시지가 여기에 표시됩니다"
+};
+
+const DROPDOWN = {
+  DEPT:["본사","연희점","성북점","서교점","압구정점","서초점","여의도점","인사점","서울역점","금옥호두연희","텍스처커피","원재료생산팀","양갱제조팀","물류관리팀","기타"],
+  TITLE:["본부장","실장","팀장","매니저","슈퍼바이저","스탭","파트타이머"],
+  CTYPE:["정규직","계약직","단기직","시급제"],
+  CSIGN:["미작성","서명전","작성완료"],
+};
+
+/********************** DV 캐시 **********************/
+const _DV = (function(){
+  const v = {};
+  v.date     = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(true).build();
+  v.dept     = SpreadsheetApp.newDataValidation().requireValueInList(DROPDOWN.DEPT,  true).setAllowInvalid(true).build();
+  v.title    = SpreadsheetApp.newDataValidation().requireValueInList(DROPDOWN.TITLE, true).setAllowInvalid(true).build();
+  v.ctype    = SpreadsheetApp.newDataValidation().requireValueInList(DROPDOWN.CTYPE, true).setAllowInvalid(true).build();
+  v.csign    = SpreadsheetApp.newDataValidation().requireValueInList(DROPDOWN.CSIGN, true).setAllowInvalid(true).build();
+  v.checkbox = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+  v.any      = SpreadsheetApp.newDataValidation().setAllowInvalid(true).build();
+  return v;
+})();
+
+/********************** 공통 유틸 **********************/
+function applyPlaceholderStyle_(cell,text){ cell.setValue(text).setFontColor(COLOR_GRAY).setFontStyle("italic").setFontSize(PH_FONT).setHorizontalAlignment("center"); }
+function applyUserInputStyle_(cell){ cell.setFontColor(COLOR_BLACK).setFontStyle("normal").setFontSize(ENTERED_FONT).setHorizontalAlignment("center"); }
+function forceBlackIfRealValue_(sh, row, col){ const vdis = String(sh.getRange(row,col).getDisplayValue()||"").trim(); if (vdis && !_isPlaceholderText_(vdis)) applyUserInputStyle_(sh.getRange(row,col)); }
+function _asDateObject_(v){ if (v instanceof Date) return v; const s = (typeof v === 'string'||typeof v === 'number')? String(v).trim():""; if (!s || _isPlaceholderText_(s)) return null; const d = new Date(v); return (d && !isNaN(d))? d : null; }
+function _isPlaceholderText_(t){ return Object.values(PH).includes(t) || t === PH.WAGE_NA; }
+function _getPlaceholder_(col){ return ({
+  [PHONE_COL]:PH.PHONE,[JOIN_COL]:PH.JOIN,[DEPT_COL]:PH.DEPT,[TITLE_COL]:PH.TITLE,
+  [H_ISSUE_COL]:PH.HISSUE,[H_EXP_COL]:PH.HEXP,[DUR_COL]:PH.DUR,[WAGE_COL]:PH.WAGE,
+  [DAYS_PER_WEEK_COL]:PH.DAYS,[DAILY_HOURS_COL]:PH.DAILY,[BREAK_COL]:PH.BREAK,
+  [WEEKLY_HOURS_COL]:PH.WEEKLY,[C_START_COL]:PH.CSTART,[C_END_COL]:PH.CEND,
+  [C_TYPE_COL]:PH.CTYPE,[C_SIGN_COL]:PH.CSIGN,[STATUS_MSG_COL]:PH.STATUS
+}[col]||"자동계산"); }
+function setDataValidationList_(rg,list){ rg.setDataValidation( (list===DROPDOWN.DEPT)? _DV.dept : (list===DROPDOWN.TITLE)? _DV.title : (list===DROPDOWN.CTYPE)? _DV.ctype : (list===DROPDOWN.CSIGN)? _DV.csign : _DV.any ); }
+function setDataValidationDate_(rg){ rg.setDataValidation(_DV.date); }
+function asNumber_(v){ if (_isPlaceholderText_(String(v||"").trim())) return NaN; const n=Number(String(v||"").replace(/[^\d.\-]/g,"")); return isFinite(n)?n:NaN; }
+
+/********************** 전화번호 서식 **********************/
+function _formatPhoneNumber_(phone){ const digits = String(phone).replace(/\D/g, ""); if (digits.length === 11) return digits.replace(/(\d{3})(\d{4})(\d{4})/, "$1-$2-$3"); if (digits.length === 10){ if (digits.startsWith("02")) return digits.replace(/(\d{2})(\d{4})(\d{4})/, "$1-$2-$3"); return digits.replace(/(\d{3})(\d{3})(\d{4})/, "$1-$2-$3"); } return null; }
+function _formatPhoneCell_(sh, row){ const cell = sh.getRange(row, PHONE_COL); const phone = String(cell.getDisplayValue()).trim(); if (phone && !_isPlaceholderText_(phone)){ const formatted = _formatPhoneNumber_(phone); if (formatted) cell.setValue(formatted); else SpreadsheetApp.getActive().toast("유효하지 않은 전화번호 양식입니다. (예: 010-1234-5678)", "입력 오류", 5); } }
+
+/********************** 시간/기간 유틸 **********************/
+function calcBreakHours_(h){ if(!isFinite(h)||h<=0) return 0; if(h>=8) return 1; if(h>=4) return 0.5; return 0; }
+function _strip(d){ return new Date(d.getFullYear(),d.getMonth(),d.getDate()); }
+function _ymdDiffVerbose_(a,b){ let y=b.getFullYear()-a.getFullYear(),m=b.getMonth()-a.getMonth(),d=b.getDate()-a.getDate(); if(d<0){m--; d+=new Date(b.getFullYear(),b.getMonth(),0).getDate();} if(m<0){y--; m+=12;} const parts=[]; if(y>0)parts.push(`${y}년`); if(m>0)parts.push(`${m}개월`); if(d>0)parts.push(`${d}일`); return parts.length?parts.join(" "):"0일"; }
+function _fullYearDiff_(a,b){ let diff=b.getFullYear()-a.getFullYear(); const anniv=new Date(b.getFullYear(),a.getMonth(),a.getDate()); if(b.getTime()<anniv.getTime()) diff--; return diff; }
+function _sameMonthDay_(a,b){ return a.getMonth()===b.getMonth()&&a.getDate()===b.getDate(); }
+
+/********************** 멀티 템플릿 초고속 배치 **********************/
+function applyTemplatesBulk_(sh, rows){
+  if (!rows || rows.length===0) return;
+  const startCol = PHONE_COL;
+  const numCols  = C_SIGN_COL - PHONE_COL + 1;
+
+  // 값 매트릭스(플레이스홀더)
+  const phRow = new Array(numCols).fill("");
+  phRow[PHONE_COL - PHONE_COL]         = PH.PHONE;
+  phRow[JOIN_COL  - PHONE_COL]         = PH.JOIN;
+  phRow[DEPT_COL  - PHONE_COL]         = PH.DEPT;
+  phRow[TITLE_COL - PHONE_COL]         = PH.TITLE;
+  phRow[H_ISSUE_COL - PHONE_COL]       = PH.HISSUE;
+  phRow[H_EXP_COL   - PHONE_COL]       = PH.HEXP;
+  phRow[DUR_COL     - PHONE_COL]       = PH.DUR;
+  phRow[WAGE_COL    - PHONE_COL]       = PH.WAGE;
+  phRow[DAYS_PER_WEEK_COL - PHONE_COL] = PH.DAYS;
+  phRow[DAILY_HOURS_COL   - PHONE_COL] = PH.DAILY;
+  phRow[BREAK_COL         - PHONE_COL] = PH.BREAK;
+  phRow[WEEKLY_HOURS_COL  - PHONE_COL] = PH.WEEKLY;
+  phRow[C_START_COL - PHONE_COL]       = PH.CSTART;
+  phRow[C_END_COL   - PHONE_COL]       = PH.CEND;
+  phRow[C_TYPE_COL  - PHONE_COL]       = PH.CTYPE;
+  phRow[C_SIGN_COL  - PHONE_COL]       = PH.CSIGN;
+
+  const values = rows.map(()=> phRow.slice());
+
+  // 유효성 매트릭스
+  const dvRow = new Array(numCols).fill(_DV.any);
+  dvRow[JOIN_COL  - PHONE_COL]   = _DV.date;
+  dvRow[H_ISSUE_COL - PHONE_COL] = _DV.date;
+  dvRow[H_EXP_COL   - PHONE_COL] = _DV.date; // 만료열도 Date 형 유지
+  dvRow[C_START_COL - PHONE_COL] = _DV.date;
+  dvRow[C_END_COL   - PHONE_COL] = _DV.date;
+  dvRow[DEPT_COL  - PHONE_COL]   = _DV.dept;
+  dvRow[TITLE_COL - PHONE_COL]   = _DV.title;
+  dvRow[C_TYPE_COL - PHONE_COL]  = _DV.ctype;
+  dvRow[C_SIGN_COL - PHONE_COL]  = _DV.csign;
+  const dvs = rows.map(()=> dvRow.slice());
+
+  const block = sh.getRange(rows[0], startCol, rows.length, numCols);
+  block.setValues(values).setDataValidations(dvs)
+       .setFontColors(values.map(()=> new Array(numCols).fill(COLOR_GRAY)))
+       .setFontStyles(values.map(()=> new Array(numCols).fill("italic")))
+       .setFontSizes(values.map(()=> new Array(numCols).fill(PH_FONT)))
+       .setHorizontalAlignments(values.map(()=> new Array(numCols).fill("center")));
+
+  // 체크박스
+  sh.getRange(rows[0], OFF_FLAG_COL, rows.length, 1).setDataValidation(_DV.checkbox).setValues(rows.map(()=>[false]));
+
+  // 마크
+  rows.forEach(r => sh.getRange(r, TEMPLATE_MARK_COL).setNote("TEMPLATED"));
+}
+
+/********************** 템플릿(단건) **********************/
+function applyRowTemplate_Batch_(sh,row){
+  const mark=sh.getRange(row,TEMPLATE_MARK_COL);
+  if(mark.getNote()==="TEMPLATED") return;
+
+  const phCols = [
+    PHONE_COL, JOIN_COL, DEPT_COL, TITLE_COL, H_ISSUE_COL, H_EXP_COL, DUR_COL, WAGE_COL,
+    DAYS_PER_WEEK_COL, DAILY_HOURS_COL, BREAK_COL, WEEKLY_HOURS_COL, C_START_COL, C_END_COL,
+    C_TYPE_COL, C_SIGN_COL, STATUS_MSG_COL
+  ];
+  const range = sh.getRange(row, 1, 1, LAST_COL);
+  const currentDisplayValues = range.getDisplayValues()[0];
+
+  const newValues = currentDisplayValues.map(v => String(v).trim());
+  const newFontColors = Array(LAST_COL).fill(COLOR_BLACK);
+  const newFontStyles = Array(LAST_COL).fill("normal");
+  const newFontSizes = Array(LAST_COL).fill(ENTERED_FONT);
+  const newHAligments = Array(LAST_COL).fill("center");
+
+  phCols.forEach(c=>{
+    const j = c-1;
+    const phText = _getPlaceholder_(c);
+    if(newValues[j] === "" || (phText && newValues[j] === phText)){
+      if (c === WAGE_COL) {
+        const titleVal = String(sh.getRange(row, TITLE_COL).getDisplayValue()).trim();
+        if(titleVal === "파트타이머") newValues[j] = PH.WAGE;
+        else if (titleVal && titleVal !== PH.TITLE) newValues[j] = PH.WAGE_NA;
+        else newValues[j] = PH.WAGE;
+      } else { newValues[j] = phText; }
+      newFontColors[j] = COLOR_GRAY; newFontStyles[j] = "italic"; newFontSizes[j] = PH_FONT;
+    }
+  });
+
+  range.setValues([newValues])
+     .setFontColors([newFontColors]).setFontStyles([newFontStyles])
+     .setFontSizes([newFontSizes]).setHorizontalAlignments([newHAligments]);
+
+  setDataValidationList_(sh.getRange(row,DEPT_COL),DROPDOWN.DEPT);
+  setDataValidationList_(sh.getRange(row,TITLE_COL),DROPDOWN.TITLE);
+  setDataValidationList_(sh.getRange(row,C_TYPE_COL),DROPDOWN.CTYPE);
+  setDataValidationList_(sh.getRange(row,C_SIGN_COL),DROPDOWN.CSIGN);
+
+  [JOIN_COL,H_ISSUE_COL,H_EXP_COL,C_START_COL,C_END_COL].forEach(c=> setDataValidationDate_(sh.getRange(row,c)) );
+
+  try{ sh.getRange(row,OFF_FLAG_COL).setDataValidation(_DV.checkbox); if (sh.getRange(row,OFF_FLAG_COL).getValue()==='') sh.getRange(row,OFF_FLAG_COL).setValue(false);}catch(_){ }
+  mark.setNote("TEMPLATED");
+}
+
+/********************** 상태 메시지/근속/하이라이트 **********************/
+function employeeMain_updateComputed_Batch_(sh,row){
+  const range = sh.getRange(row, 1, 1, LAST_COL);
+  const values = range.getValues()[0];
+  const displayValues = range.getDisplayValues()[0];
+
+  const backgrounds = range.getBackgrounds()[0];
+  const newValues = [...values];
+  const newFontColors = range.getFontColors()[0];
+  const newFontStyles = range.getFontStyles()[0];
+  const newFontSizes = range.getFontSizes()[0];
+  const newHAligments = range.getHorizontalAlignments()[0];
+  const newBackgrounds = [...backgrounds];
+  const fontWeights = range.getFontWeights()[0];
+
+  // 1) 휴게시간
+  const daily=asNumber_(displayValues[DAILY_HOURS_COL-1]);
+  const brColIdx = BREAK_COL-1;
+  if(isFinite(daily)){
+    const br=calcBreakHours_(daily);
+    if(br > 0){ newValues[brColIdx] = br.toFixed(1); newFontColors[brColIdx] = COLOR_BLACK; newFontStyles[brColIdx] = "normal"; newFontSizes[brColIdx] = ENTERED_FONT; }
+    else{ newValues[brColIdx] = PH.BREAK; newFontColors[brColIdx] = COLOR_GRAY; newFontStyles[brColIdx] = "italic"; newFontSizes[brColIdx] = PH_FONT; }
+  } else { newValues[brColIdx] = PH.BREAK; newFontColors[brColIdx] = COLOR_GRAY; newFontStyles[brColIdx] = "italic"; newFontSizes[brColIdx] = PH_FONT; }
+
+  // 2) 주근로시간
+  const days=asNumber_(displayValues[DAYS_PER_WEEK_COL-1]);
+  const wColIdx = WEEKLY_HOURS_COL-1;
+  if(isFinite(days)&&isFinite(daily)){
+    const w=days*daily;
+    if(w > 0){ newValues[wColIdx] = w.toFixed(1) + "시간"; newFontColors[wColIdx] = COLOR_BLACK; newFontStyles[wColIdx] = "normal"; newFontSizes[wColIdx] = ENTERED_FONT; }
+    else{ newValues[wColIdx] = PH.WEEKLY; newFontColors[wColIdx] = COLOR_GRAY; newFontStyles[wColIdx] = "italic"; newFontSizes[wColIdx] = PH_FONT; }
+  } else { newValues[wColIdx] = PH.WEEKLY; newFontColors[wColIdx] = COLOR_GRAY; newFontStyles[wColIdx] = "italic"; newFontSizes[wColIdx] = PH_FONT; }
+
+  // 3) 시급 PH
+  const wageColIdx = WAGE_COL-1;
+  const titleVal = String(displayValues[TITLE_COL-1]||"").trim();
+  const wageVal = asNumber_(displayValues[wageColIdx]);
+  if (titleVal === "파트타이머") {
+    if (!isFinite(wageVal) || wageVal <= 0) { newValues[wageColIdx] = PH.WAGE; newFontColors[wageColIdx] = COLOR_GRAY; newFontStyles[wageColIdx] = "italic"; newFontSizes[wageColIdx] = PH_FONT; }
+  } else if (titleVal && titleVal !== PH.TITLE) {
+    if (!isFinite(wageVal) || wageVal <= 0) { newValues[wageColIdx] = PH.WAGE_NA; newFontColors[wageColIdx] = COLOR_GRAY; newFontStyles[wageColIdx] = "italic"; newFontSizes[wageColIdx] = PH_FONT; }
+  }
+
+  // 4) 보건증 만료 자동/수동 존중
+  applyExpAutoIfNeeded_Batch_(sh, row, newValues, newFontColors);
+
+  // 5) 근무기간
+  const joinV_dur = _asDateObject_(values[JOIN_COL-1]);
+  const endV_dur = _asDateObject_(values[C_END_COL-1]);
+  const today=_strip(new Date());
+  const durColIdx = DUR_COL-1;
+  if (joinV_dur){
+    const start=_strip(joinV_dur);
+    const endRef = endV_dur ? _strip(endV_dur) : today;
+    newValues[durColIdx] = _ymdDiffVerbose_(start,endRef);
+    newFontColors[durColIdx] = COLOR_BLACK; newFontStyles[durColIdx] = "normal"; newFontSizes[durColIdx] = ENTERED_FONT;
+  } else { newValues[durColIdx] = PH.DUR; newFontColors[durColIdx] = COLOR_GRAY; newFontStyles[durColIdx] = "italic"; newFontSizes[durColIdx] = PH_FONT; }
+
+  // 6) AA 상태
+  if (_hasStatusCol_(sh)){
+    const statusMsg = _updateStatusMsg_Internal_(sh, row, values, displayValues);
+    const statusColIdx = STATUS_MSG_COL-1;
+    newValues[statusColIdx] = statusMsg.text;
+    newFontColors[statusColIdx] = statusMsg.color;
+    if (statusMsg.color === COLOR_GRAY) { newFontStyles[statusColIdx] = "italic"; newFontSizes[statusColIdx] = PH_FONT; } else { newFontStyles[statusColIdx] = "normal"; newFontSizes[statusColIdx] = ENTERED_FONT; }
+  }
+
+  // 날짜칸 실값이면 스타일 해제
+  [JOIN_COL-1, H_ISSUE_COL-1, H_EXP_COL-1, C_START_COL-1, C_END_COL-1]
+    .forEach(ci => _applyRealDateStyleIfAny_(displayValues, values, ci, newFontColors, newFontStyles, newFontSizes));
+
+  // 7) D-50 하이라이트
+  const exp_d50 = _asDateObject_(newValues[H_EXP_COL-1]);
+  const end_d50 = _asDateObject_(newValues[C_END_COL-1]);
+  _checkAndSetD50Highlight_(exp_d50, H_EXP_COL-1, today, newBackgrounds, fontWeights);
+  _checkAndSetD50Highlight_(end_d50, C_END_COL-1, today, newBackgrounds, fontWeights);
+
+  range.setValues([newValues])
+     .setFontColors([newFontColors]).setFontStyles([newFontStyles])
+     .setFontSizes([newFontSizes]).setHorizontalAlignments([newHAligments])
+     .setBackgrounds([newBackgrounds]).setFontWeights([fontWeights]);
+}
+
+function _applyRealDateStyleIfAny_(displayValues, values, colIdx, fontColors, fontStyles, fontSizes){
+  const vDate = _asDateObject_(values[colIdx]);
+  const vText = String(displayValues[colIdx] || "").trim();
+  const isReal = !!vDate || vText === "무기한";
+  if (isReal) { fontColors[colIdx] = COLOR_BLACK; fontStyles[colIdx] = "normal"; fontSizes[colIdx] = ENTERED_FONT; }
+}
+
+/********************** D-50 강조/알림 **********************/
+function _d50FontWeight_(diff){ if (diff > 50) return "normal"; if (diff >= 8)  return "normal"; return "bold"; }
+function _d50BgColor_(diff){ if (diff > 50) return DEFAULT_BG_COLOR; if (diff >= 31) return D50_BG_TIER1; if (diff >= 15) return D50_BG_TIER2; if (diff >= 8)  return D50_BG_TIER3; if (diff >= 2)  return D50_BG_TIER4; if (diff >= 0)  return D50_BG_TIER5; return D50_BG_OVERDUE; }
+function _checkAndSetD50Highlight_(date, colIdx, today, backgrounds, fontWeights){ if (date){ const diff = Math.ceil((_strip(date) - today) / (1000*60*60*24)); backgrounds[colIdx] = _d50BgColor_(diff); fontWeights[colIdx] = _d50FontWeight_(diff); } else { backgrounds[colIdx] = DEFAULT_BG_COLOR; fontWeights[colIdx] = "normal"; } }
+function notifyIfD50_onEdit(sh,row){
+  const tz=Session.getScriptTimeZone()||"Asia/Seoul";
+  const today=_strip(new Date());
+  const exp=_asDateObject_(sh.getRange(row,H_EXP_COL).getValue());
+  const end=_asDateObject_(sh.getRange(row,C_END_COL).getValue());
+  const dp = PropertiesService.getDocumentProperties();
+  function ping(d, label){
+    if(!d) return; const diff = Math.ceil((_strip(d)-today)/(1000*60*60*24));
+    const hits = [50,30,14,7,3,1,0,-1]; let hit = null;
+    for (const t of hits){ if ((t >= 0 && diff === t) || (t === -1 && diff < 0 && diff > -2)) { hit = t; break; } }
+    if (hit === null) return; const key = `D50_${label}_${row}_${hit}`; const stamp = Utilities.formatDate(today, tz, "yyyy-MM-dd");
+    if (dp.getProperty(key) === stamp) return; dp.setProperty(key, stamp); const ymd = Utilities.formatDate(d, tz, "yyyy-MM-dd");
+    const msg = (hit >= 0) ? `${label} D-${hit}: ${ymd}` : `${label} 마감 지남: ${ymd}`; SpreadsheetApp.getActive().toast(msg, "알림", 6);
+  }
+  ping(exp, "보건증 만료"); ping(end, "근로계약 만료");
+}
+function checkAllD50_Daily(){
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME); if (!sh) return; const last = sh.getLastRow(); if (last < FIRST_DATA_ROW) return;
+  const range = sh.getRange(FIRST_DATA_ROW, 1, last - FIRST_DATA_ROW + 1, LAST_COL);
+  const values = range.getValues(); const backgrounds = range.getBackgrounds(); const fontWeights = range.getFontWeights();
+  const today = _strip(new Date());
+  for (let i = 0; i < values.length; i++){
+    const exp = _asDateObject_(values[i][H_EXP_COL - 1]); const end = _asDateObject_(values[i][C_END_COL - 1]);
+    _checkAndSetD50Highlight_(exp, H_EXP_COL - 1, today, backgrounds[i], fontWeights[i]);
+    _checkAndSetD50Highlight_(end, C_END_COL - 1, today, backgrounds[i], fontWeights[i]);
+  }
+  range.setBackgrounds(backgrounds).setFontWeights(fontWeights);
+}
+
+/********************** 상태 메시지 내부 로직 **********************/
+function _updateStatusMsg_Internal_(sh,row,values,displayValues){
+  const name=String(displayValues[NAME_COL-1]||"").trim();
+  let joinV = _asDateObject_(values[JOIN_COL-1]);
+  let endV = _asDateObject_(values[C_END_COL-1]);
+  const tz=Session.getScriptTimeZone()||"Asia/Seoul";
+  let result = {text: PH.STATUS, color: COLOR_GRAY};
+  if(!name){result.text = ""; return result;}
+  if(!joinV){ result.text = "📅 입사일이 등록되지 않았습니다."; return result; }
+  const today=_strip(new Date()); const joined=_strip(joinV); result.color = COLOR_BLACK;
+  if(endV && endV < today) { const ymd = Utilities.formatDate(endV, tz, "yyyy-MM-dd"); result.text = `(계약만료 ${ymd})`; result.color = COLOR_GRAY; return result; }
+  const years=_fullYearDiff_(joined,today); const isAnniv=years>0&&_sameMonthDay_(joined,today);
+  if(isAnniv){ result.text = `🎉 ${name}님, 입사 ${years}주년을 축하드립니다!`; return result; }
+  result.text = `근속 ${_ymdDiffVerbose_(joined,today)}째 근무 중입니다.`; return result;
+}
+function _hasStatusCol_(sh){ try { return STATUS_MSG_COL <= sh.getMaxColumns(); } catch (_) { return false; } }
+
+/********************** 보건증/숫자 정규화 **********************/
+function applyExpAutoIfNeeded_Batch_(sh, row, values, fontColors){
+  const issueV = values[H_ISSUE_COL - 1]; const expV = values[H_EXP_COL - 1];
+  const issueD = _asDateObject_(issueV); const expD = _asDateObject_(expV);
+  const expCell = sh.getRange(row, H_EXP_COL); const expText = String(expCell.getDisplayValue() || "").trim();
+  const isPH = (t) => t === "" || t === PH.HEXP || _isPlaceholderText_(t);
+  if (!isPH(expText)) { if (expD) expCell.setNumberFormat("yyyy-mm-dd"); fontColors[H_EXP_COL - 1] = COLOR_BLACK; return; }
+  if (issueD) { const auto = new Date(issueD); auto.setFullYear(auto.getFullYear() + 1); values[H_EXP_COL - 1] = auto; expCell.setNumberFormat("yyyy-mm-dd"); fontColors[H_EXP_COL - 1] = COLOR_BLACK; return; }
+  expCell.setValue(PH.HEXP).setFontColor(COLOR_GRAY).setFontStyle("italic").setHorizontalAlignment("center"); fontColors[H_EXP_COL - 1] = COLOR_GRAY;
+}
+function enforceRegularTypeDefaults_Batch_(sh, row){
+  const range = sh.getRange(row, JOIN_COL, 1, C_END_COL-JOIN_COL+1);
+  const values = range.getValues()[0]; const type = String(sh.getRange(row, C_TYPE_COL).getDisplayValue() || "").trim();
+  if (type !== "정규직") return; const join = _asDateObject_(sh.getRange(row, JOIN_COL).getValue());
+  const startColIdx = C_START_COL-JOIN_COL; const endColIdx = C_END_COL-JOIN_COL;
+  if (join) { values[startColIdx] = join; sh.getRange(row, C_START_COL).setNumberFormat("yyyy-mm-dd"); }
+  values[endColIdx] = "무기한"; range.setValues([values]); applyUserInputStyle_(sh.getRange(row, C_END_COL));
+}
+function normalizeNumericInputs_Batch_(sh, row){
+  const range = sh.getRange(row, WAGE_COL, 1, DAILY_HOURS_COL-WAGE_COL+1);
+  const values = range.getDisplayValues();
+  const WAGE_IDX = 0; const DAYS_IDX = DAYS_PER_WEEK_COL-WAGE_COL; const DAILY_IDX = DAILY_HOURS_COL-WAGE_COL;
+  const wage = asNumber_(values[0][WAGE_IDX]); const days = asNumber_(values[0][DAYS_IDX]); const daily = asNumber_(values[0][DAILY_IDX]);
+  if (isFinite(wage) && wage > 0) values[0][WAGE_IDX] = wage;
+  if (isFinite(days)) values[0][DAYS_IDX] = Math.round(days);
+  if (isFinite(daily)) values[0][DAILY_IDX] = Math.round(daily*10)/10;
+  range.setValues(values);
+  [JOIN_COL, H_ISSUE_COL, H_EXP_COL, C_START_COL, C_END_COL].forEach(c=>{ const cell=sh.getRange(row,c); const val = cell.getValue(); if(_asDateObject_(val) && String(val).trim() !== "무기한") cell.setNumberFormat("yyyy-mm-dd"); });
+  if(isFinite(wage) && wage > 0) sh.getRange(row, WAGE_COL).setNumberFormat("#,##0");
+  if(isFinite(days)) sh.getRange(row, DAYS_PER_WEEK_COL).setNumberFormat('"주 "0"일"');
+  if(isFinite(daily)) sh.getRange(row, DAILY_HOURS_COL).setNumberFormat('0.0"시간"');
+}
+
+/********************** 번호 재정렬/초기화 **********************/
+function renumber_Batch_(){
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME);
+  const last = sh.getLastRow(); if (last < FIRST_DATA_ROW) return;
+  const nRows = last - FIRST_DATA_ROW + 1;
+  const dataRange = sh.getRange(FIRST_DATA_ROW, NAME_COL, nRows, LAST_COL - NAME_COL + 1);
+  const dataValues = dataRange.getDisplayValues();
+  const templNotes = sh.getRange(FIRST_DATA_ROW, TEMPLATE_MARK_COL, nRows, 1).getNotes();
+  const offFlags   = sh.getRange(FIRST_DATA_ROW, OFF_FLAG_COL,   nRows, 1).getValues();
+  const nameColIdx = 0; const phoneColIdx = PHONE_COL - NAME_COL;
+  const numbers = []; let n = 1;
+  for (let i = 0; i < dataValues.length; i++){
+    const rowArr = dataValues[i]; const nm = String(rowArr[nameColIdx] || "").trim();
+    const hasRealData = rowArr.slice(phoneColIdx).some(v => { const t = String(v || "").trim(); return t !== "" && !_isPlaceholderText_(t); });
+    const templated = (templNotes[i][0] === "TEMPLATED"); const offChecked = !!offFlags[i][0];
+    numbers.push([(nm || hasRealData || templated || offChecked) ? n++ : ""]);
+  }
+  sh.getRange(FIRST_DATA_ROW, NO_COL, numbers.length, 1).setValues(numbers);
+}
+function resetRowKeepNumber_Batch_(sh,row){ sh.getRange(row,NAME_COL,1,STATUS_MSG_COL-NAME_COL+1).clearContent().clearDataValidations(); sh.getRange(row,OFF_FLAG_COL).clearDataValidations().setValue(""); sh.getRange(row,TEMPLATE_MARK_COL).setNote(""); }
+function cleanupRowIfNoManual_Batch_(sh,row){ const range = sh.getRange(row,NAME_COL,1,STATUS_MSG_COL-NAME_COL+1); const colors=range.getFontColors()[0]; const hasManual=colors.some(c=>c===COLOR_BLACK); if(!hasManual){ range.clearContent().clearDataValidations(); sh.getRange(row,OFF_FLAG_COL).clearDataValidations().setValue(""); } }
+function _checkRowHasManualData_(sh, row){ const manualCols = [PHONE_COL, JOIN_COL, DEPT_COL, TITLE_COL, H_ISSUE_COL, H_EXP_COL, WAGE_COL, DAYS_PER_WEEK_COL, DAILY_HOURS_COL, C_START_COL, C_END_COL, C_TYPE_COL, C_SIGN_COL]; for (const col of manualCols){ const value = sh.getRange(row, col).getDisplayValue().trim(); if (value && !_isPlaceholderText_(value)) return true; } return false; }
+
+/********************** 오프시트 연동 **********************/
+function getOrCreateOffsheet_(){ const ss=SpreadsheetApp.getActive(); let sh=ss.getSheetByName(OFFSHEET_NAME); if(!sh) sh=ss.insertSheet(OFFSHEET_NAME); return sh; }
+function renumberOffsheet_Batch_(off){ const last=off.getLastRow(); if(last < OFF_FIRST_ROW) return; const nameValues = off.getRange(OFF_FIRST_ROW, OFF_NAME_COL, last-OFF_FIRST_ROW+1, 1).getDisplayValues(); const numbers = []; let n=1; for(let i=0; i<nameValues.length; i++){ if(String(nameValues[i][0]).trim()){ numbers.push([n++]); } else { numbers.push([""]); } } off.getRange(OFF_FIRST_ROW, OFF_NO_COL, numbers.length, 1).setValues(numbers); }
+function copyRowToOffsheet_Batch_(sh,row){
+  const off=getOrCreateOffsheet_(); const dst=off.getLastRow()<OFF_FIRST_ROW?OFF_FIRST_ROW:off.getLastRow()+1;
+  const cols = [ [OFF_NAME_COL,NAME_COL],[OFF_PHONE_COL,PHONE_COL],[OFF_JOIN_COL,JOIN_COL],[OFF_TDATE_COL,C_END_COL],[OFF_DEPT_COL,DEPT_COL],[OFF_TITLE_COL,TITLE_COL],[OFF_DUR_COL,DUR_COL],[OFF_WAGE_COL,WAGE_COL],[OFF_DAYS_COL,DAYS_PER_WEEK_COL],[OFF_DAILY_COL,DAILY_HOURS_COL],[OFF_BREAK_COL,BREAK_COL],[OFF_WEEKLY_COL,WEEKLY_HOURS_COL],[OFF_C_START_COL,C_START_COL],[OFF_C_END_COL,C_END_COL],[OFF_C_TYPE_COL,C_TYPE_COL],[OFF_C_SIGN_COL,C_SIGN_COL] ];
+  cols.forEach(([d,s])=>{ const isDateSource = [JOIN_COL, C_START_COL, C_END_COL, H_ISSUE_COL, H_EXP_COL].includes(s); const isFormattedNumber = [WAGE_COL, DAYS_PER_WEEK_COL, DAILY_HOURS_COL, BREAK_COL, WEEKLY_HOURS_COL, DUR_COL].includes(s); const v = isDateSource ? sh.getRange(row,s).getValue() : isFormattedNumber ? sh.getRange(row,s).getDisplayValue() : sh.getRange(row,s).getDisplayValue(); const targetCell = off.getRange(dst,d); targetCell.setValue(v); const offDateCols = [OFF_JOIN_COL, OFF_TDATE_COL, OFF_C_START_COL, OFF_C_END_COL]; if (offDateCols.includes(d) && v instanceof Date) targetCell.setNumberFormat("yyyy-mm-dd"); });
+  const eCell = off.getRange(dst, OFF_TDATE_COL); const hCell = off.getRange(dst, OFF_DUR_COL);
+  eCell.setDataValidation(_DV.date).setValue("더블클릭 날짜 선택").setFontColor(COLOR_GRAY).setFontStyle("italic").setFontSize(PH_FONT).setHorizontalAlignment("center");
+  hCell.setValue(PH.DUR).setFontColor(COLOR_GRAY).setFontStyle("italic").setFontSize(PH_FONT).setHorizontalAlignment("center");
+  renumberOffsheet_Batch_(off);
+}
+function removeFromOffsheetByNamePhone_(name,phone){ const off=SpreadsheetApp.getActive().getSheetByName(OFFSHEET_NAME); if(!off) return; const last=off.getLastRow(); if(last < OFF_FIRST_ROW) return; const dataRange = off.getRange(OFF_FIRST_ROW, OFF_NAME_COL, last - OFF_FIRST_ROW + 1, OFF_PHONE_COL - OFF_NAME_COL + 1); const values = dataRange.getDisplayValues(); const nameToFind = String(name||"").trim(); const phoneToFind = String(phone||"").trim(); let foundRowIndex = -1; for(let i = 0; i < values.length; i++){ const n=String(values[i][0]||"").trim(); const p=String(values[i][OFF_PHONE_COL - OFF_NAME_COL]||"").trim(); if(n === nameToFind && p === phoneToFind){ foundRowIndex = OFF_FIRST_ROW + i; break; } } if (foundRowIndex !== -1){ off.getRange(foundRowIndex, OFF_NO_COL, 1, OFF_STATUS_COL - OFF_NO_COL + 1).clearContent(); SpreadsheetApp.getActive().toast("직원 복귀: 퇴사자 명단 정보가 삭제되었습니다.", "✅ 완료", 4); } renumberOffsheet_Batch_(off); }
+
+/********************** onEdit 메인 **********************/
+function employeeMain_onEditHandler(e){
+  try{
+    if(!e||!e.range) return; const dp = PropertiesService.getDocumentProperties(); if (dp.getProperty('WK_SKIP') === '1') return;
+    const sh=e.range.getSheet(); if (!sh) return; if (sh.getName()!==SHEET_NAME && sh.getName()!==OFFSHEET_NAME) return;
+
+    // A) 퇴사자 등록 시트 처리
+    if (sh.getName()===OFFSHEET_NAME){ _handleOffsheetOnEdit_(e, sh); return; }
+
+    // B) 직원명단 처리
+    const r1=e.range.getRow(), c1=e.range.getColumn(); const nR=e.range.getNumRows(), nC=e.range.getNumColumns(); if(r1<FIRST_DATA_ROW) return;
+
+    // B-1) 이름열 멀티 붙여넣기 초고속 루트
+    const isMulti = (nR>1 || nC>1);
+    if (isMulti && c1===NAME_COL && nC===1){
+      const start=r1, end=r1+nR-1; const nameVals = sh.getRange(start, NAME_COL, nR, 1).getValues();
+      const rowsNeedTemplate = []; const rowsNeedReset = [];
+      for (let i=0;i<nameVals.length;i++){ const rr=start+i; const nm=String(nameVals[i][0]||'').trim(); if (nm) rowsNeedTemplate.push(rr); else if (!_checkRowHasManualData_(sh, rr)) rowsNeedReset.push(rr); }
+      // 초기화
+      rowsNeedReset.forEach(rr=> resetRowKeepNumber_Batch_(sh, rr));
+      // 템플릿/검증 일괄 적용
+      applyTemplatesBulk_(sh, rowsNeedTemplate);
+      renumber_Batch_(); SpreadsheetApp.flush(); return;
+    }
+
+    // B-2) 이름 입력/삭제(단건/기타 케이스)
+    if(c1<=NAME_COL && NAME_COL<=c1+nC-1){
+      for(let row=r1; row<r1+nR; row++){
+        const nm=String(sh.getRange(row,NAME_COL).getDisplayValue()||"").trim();
+        if(nm){ applyRowTemplate_Batch_(sh,row); applyUserInputStyle_(sh.getRange(row,NAME_COL)); SpreadsheetApp.flush(); employeeMain_updateComputed_Batch_(sh,row); }
+        else { const hasManual = _checkRowHasManualData_(sh, row); if (hasManual){ sh.getRange(row, NAME_COL).clearContent(); SpreadsheetApp.flush(); employeeMain_updateComputed_Batch_(sh, row); } else { resetRowKeepNumber_Batch_(sh, row); } }
+      }
+      SpreadsheetApp.flush(); renumber_Batch_(); return;
+    }
+
+    // B-3) 퇴사자 체크/해제
+    if(c1<=OFF_FLAG_COL && OFF_FLAG_COL<=c1+nC-1){
+      const row = r1; const checked=!!sh.getRange(row,OFF_FLAG_COL).getValue();
+      if(checked) { copyRowToOffsheet_Batch_(sh,row); SpreadsheetApp.getActive().toast("퇴사자 시트에 등록되었습니다.", "안내", 3); }
+      else { removeFromOffsheetByNamePhone_( sh.getRange(row,NAME_COL).getDisplayValue(), sh.getRange(row,PHONE_COL).getDisplayValue() ); cleanupRowIfNoManual_Batch_(sh,row); }
+      SpreadsheetApp.flush(); employeeMain_updateComputed_Batch_(sh,row); return;
+    }
+
+    // B-4) 일반 입력 경로 (블록 처리)
+    const userCols = [ PHONE_COL,JOIN_COL,DEPT_COL,TITLE_COL,H_ISSUE_COL,H_EXP_COL,WAGE_COL, DAYS_PER_WEEK_COL,DAILY_HOURS_COL,C_START_COL,C_END_COL,C_TYPE_COL,C_SIGN_COL ];
+    const editRange = e.range; const editValues = editRange.getValues(); const editDisplayValues = editRange.getDisplayValues();
+    const newFontColors = Array(nR).fill().map(()=>Array(nC).fill(COLOR_BLACK));
+    const newFontStyles = Array(nR).fill().map(()=>Array(nC).fill("normal"));
+    const newFontSizes  = Array(nR).fill().map(()=>Array(nC).fill(ENTERED_FONT));
+    const newHAligns    = Array(nR).fill().map(()=>Array(nC).fill("center"));
+    const newValuesToSet = editValues.map(arr => [...arr]);
+
+    for(let i=0;i<nR;i++){
+      const row=r1+i; for(let j=0;j<nC;j++){ const col=c1+j; if(!userCols.includes(col)) continue; const vdis=String(editDisplayValues[i][j]||"").trim(); const ph=_getPlaceholder_(col);
+        if(vdis===""||_isPlaceholderText_(vdis)){ newValuesToSet[i][j] = ph; newFontColors[i][j]=COLOR_GRAY; newFontStyles[i][j] = "italic"; newFontSizes[i][j]=PH_FONT; }
+      }
+    }
+
+    // 열 단위 DV 일괄 적용(캐시 사용)
+    const dvListCols = { [DEPT_COL]: DROPDOWN.DEPT, [TITLE_COL]: DROPDOWN.TITLE, [C_TYPE_COL]: DROPDOWN.CTYPE, [C_SIGN_COL]: DROPDOWN.CSIGN };
+    const dateValCols = [JOIN_COL, H_ISSUE_COL, H_EXP_COL, C_START_COL, C_END_COL];
+    for (let j=0;j<nC;j++){ const col=c1+j; const targetRange = sh.getRange(r1, col, nR, 1); if (dvListCols[col]) setDataValidationList_(targetRange, dvListCols[col]); else if (dateValCols.includes(col)) setDataValidationDate_(targetRange); }
+
+    editRange.setValues(newValuesToSet).setFontColors(newFontColors).setFontStyles(newFontStyles).setFontSizes(newFontSizes).setHorizontalAlignments(newHAligns);
+
+    // 후처리: 행단위 재계산
+    if (nR * nC > 1){ for (let row=r1; row<r1+nR; row++){ normalizeNumericInputs_Batch_(sh,row); employeeMain_updateComputed_Batch_(sh,row); } SpreadsheetApp.flush(); renumber_Batch_(); }
+    else {
+      const row=r1; if (c1===PHONE_COL) _formatPhoneCell_(sh,row);
+      if (c1===H_ISSUE_COL || c1===H_EXP_COL) applyExpAutoIfNeeded_Batch_(sh, row, sh.getRange(row,1,1,LAST_COL).getValues()[0], sh.getRange(row,1,1,LAST_COL).getFontColors()[0]);
+      if (c1===C_TYPE_COL) enforceRegularTypeDefaults_Batch_(sh, row);
+      if (userCols.includes(c1)) { normalizeNumericInputs_Batch_(sh,row); SpreadsheetApp.flush(); employeeMain_updateComputed_Batch_(sh,row); }
+      const userColsAll = [ PHONE_COL,JOIN_COL,DEPT_COL,TITLE_COL,H_ISSUE_COL,H_EXP_COL,WAGE_COL, DAYS_PER_WEEK_COL,DAILY_HOURS_COL,C_START_COL,C_END_COL,C_TYPE_COL,C_SIGN_COL ]; if (userColsAll.includes(c1)) forceBlackIfRealValue_(sh,row,c1);
+      const dateCols = [JOIN_COL,H_ISSUE_COL,H_EXP_COL,C_START_COL,C_END_COL]; if (dateCols.includes(c1)){ const val = sh.getRange(row, c1).getValue(); if (_asDateObject_(val)) sh.getRange(row,c1).setNumberFormat("yyyy-mm-dd").setFontColor(COLOR_BLACK).setFontStyle("normal").setFontSize(ENTERED_FONT); }
+      notifyIfD50_onEdit(sh, row); renumber_Batch_();
+    }
+  }catch(err){ console.error("employeeMain_onEditHandler",err); }
+}
+
+/********************** 퇴사자 시트 onEdit **********************/
+function _handleOffsheetOnEdit_(e, sh){
+  const r1 = e.range.getRow(), c1 = e.range.getColumn(); if (r1 < OFF_FIRST_ROW) return;
+  const setPH = (rg, text) => rg.setValue(text).setFontColor(COLOR_GRAY).setFontStyle("italic").setFontSize(PH_FONT).setHorizontalAlignment("center");
+  const setDateDV = (rg) => setDataValidationDate_(rg);
+  if (c1 === OFF_TDATE_COL){ const cellE = sh.getRange(r1, OFF_TDATE_COL); const v = cellE.getValue(); setDateDV(cellE); if (_asDateObject_(v)){ cellE.setNumberFormat("yyyy-mm-dd").setFontColor(COLOR_BLACK).setFontStyle("normal").setFontSize(ENTERED_FONT).setHorizontalAlignment("center"); const j = _asDateObject_(sh.getRange(r1, OFF_JOIN_COL).getValue()); const eDate = _strip(v); const txt = j ? _ymdDiffVerbose_(_strip(j), eDate) : ""; const hCell = sh.getRange(r1, OFF_DUR_COL); if (txt) hCell.setValue(txt).setFontColor(COLOR_BLACK).setFontStyle("normal").setFontSize(ENTERED_FONT).setHorizontalAlignment("center"); else setPH(hCell, PH.DUR); } else { setPH(cellE, "더블클릭 날짜 선택"); setPH(sh.getRange(r1, OFF_DUR_COL), PH.DUR); } }
+  const lastColToCheck = Math.max(OFF_DUR_COL, OFF_TDATE_COL); const disp = sh.getRange(r1, 1, 1, lastColToCheck).getDisplayValues()[0];
+  if (!String(disp[OFF_TDATE_COL-1]||"").trim() || _isPlaceholderText_(disp[OFF_TDATE_COL-1])){ setPH(sh.getRange(r1, OFF_TDATE_COL), "더블클릭 날짜 선택"); setDateDV(sh.getRange(r1, OFF_TDATE_COL)); }
+  if (!String(disp[OFF_DUR_COL-1]||"").trim() || _isPlaceholderText_(disp[OFF_DUR_COL-1])){ setPH(sh.getRange(r1, OFF_DUR_COL), PH.DUR); }
+}
+
+/********************** 유효성/배치 자가진단 **********************/
+function employeeMain_verifyColumnLayout(){
+  const sh=SpreadsheetApp.getActive().getSheetByName(SHEET_NAME); if(!sh){ SpreadsheetApp.getActive().toast("직원명단 시트를 찾지 못했습니다.","오류",5); return; }
+  const HDR = 6; const expect = [ [NO_COL, "No"], [NAME_COL, "이름"], [PHONE_COL, "연락처"], [JOIN_COL, "입사일"], [H_ISSUE_COL, "보건증"], [H_EXP_COL, "만료"], [DUR_COL, "근무기간"], [BREAK_COL, "휴게"], [WEEKLY_HOURS_COL, "주 근로시간"], [C_START_COL, "계약"], [C_END_COL, "계약"], [STATUS_MSG_COL, "상태"] ];
+  const mismatches = []; expect.forEach(([col, label])=>{ const h = String(sh.getRange(HDR, col).getDisplayValue()).trim(); if (!h || h.indexOf(label) === -1) mismatches.push(`${label} → ${col}열 예상, 실제: "${h||"(빈칸)"}"`); });
+  if (mismatches.length) SpreadsheetApp.getActive().toast("열 배치 어긋남:\n" + mismatches.join("\n"), "점검 필요", 8); else SpreadsheetApp.getActive().toast("열 배치 정상입니다.", "완료", 3);
+}
+
+/********************** 매일 1회 리프레시 **********************/
+function employeeMain_dailyRefresh(){
+  const ss = SpreadsheetApp.getActive(); const sh = ss.getSheetByName(SHEET_NAME); if (!sh) return;
+  const last = sh.getLastRow(); for (let r = FIRST_DATA_ROW; r <= last; r++){
+    const name = String(sh.getRange(r, NAME_COL).getValue() || "").trim(); const dataLeft = _checkRowHasManualData_(sh, r); if (!name && !dataLeft) continue;
+    const joined = sh.getRange(r, JOIN_COL).getValue(); if (joined instanceof Date){ const label = _ymdDiffVerbose_(_strip(joined), _strip(new Date())); if (label){ const durCell = sh.getRange(r, DUR_COL); durCell.setValue(label).setHorizontalAlignment("center"); } }
+    employeeMain_updateComputed_Batch_(sh, r);
+  }
+}

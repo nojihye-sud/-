@@ -1,0 +1,37 @@
+/************************************************************
+ * employeeMain_onEdit_staffAutofillStub.gs ✅ (안전 스텁)
+ * - onEditRelay에서 이름 입력(F11:Q12) 시 호출되는 함수명 보존
+ * - 내부: 기존 employeeMain 계열 템플릿/PH/DV 함수를 우선 사용
+ * - 아무 것도 없을 때만 최소 보정(구조/기능 변경 없음)
+ ************************************************************/
+
+function handleTimesheetAutofillFromStaff_(timesheetSheet) {
+  try {
+    if (!timesheetSheet || !timesheetSheet.getRange) return;
+
+    // 이름 영역(F11:Q12) 병합/비병합 모두 대응
+    var rng = timesheetSheet.getRange(11, 6, 2, 12);
+    var merged = rng.getMergedRanges();
+    var readRg = (merged && merged.length) ? merged[0] : rng;
+    var name = String(readRg.getDisplayValue() || '').trim();
+    if (!name) return;
+
+    // 1순위: 전체 템플릿/드롭다운 세팅(프로젝트에 이미 존재하는 함수 사용)
+    if (typeof employeeMain_initializeSheet === 'function') {
+      employeeMain_initializeSheet();   // 기존 함수명 가정
+      return;
+    }
+
+    // 2순위: 단건 템플릿 적용(프로젝트에 이미 존재하는 함수 사용)
+    if (typeof applyRowTemplate_ === 'function') {
+      var FIRST_DATA_ROW = (typeof this.FIRST_DATA_ROW === 'number') ? this.FIRST_DATA_ROW : 30;
+      applyRowTemplate_(timesheetSheet, FIRST_DATA_ROW);
+      return;
+    }
+
+    // 3순위(최소 보정): 기본 정렬/정렬만 맞춤 — 기능 변경 없음
+    try { timesheetSheet.getRange('S30:Z60').setHorizontalAlignment('center'); } catch (_) {}
+  } catch (e) {
+    try { Logger.log('handleTimesheetAutofillFromStaff_ stub error: ' + e); } catch (_){}
+  }
+}

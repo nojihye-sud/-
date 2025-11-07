@@ -1,0 +1,37 @@
+/*******************************************************
+* altLeaveHandler.gs (S열 전담)
+* - 구조/기능/검증은 WEEKCORE로 위임
+* - 내부 clear/set 연쇄 onEdit는 WK_SKIP로 차단
+*******************************************************/
+function altLeaveHandler(e) {
+try {
+if (!e || !e.range || !e.range.getSheet) return;
+
+var dp = PropertiesService.getDocumentProperties();
+if (dp.getProperty('WK_SKIP') === '1') return;
+
+var sh = e.range.getSheet();
+var name = sh.getName() || "";
+
+var SHEET_PREFIX = (typeof WEEKCORE !== 'undefined' && WEEKCORE.CFG && WEEKCORE.CFG.SHEET_PREFIX) ? WEEKCORE.CFG.SHEET_PREFIX : '근무현황';
+var FIRST_ROW = (typeof WEEKCORE !== 'undefined' && WEEKCORE.CFG && WEEKCORE.CFG.FIRST_ROW) ? WEEKCORE.CFG.FIRST_ROW : 30;
+var COL_S = (typeof WEEKCORE !== 'undefined' && WEEKCORE.CFG && WEEKCORE.CFG.COL_S) ? WEEKCORE.CFG.COL_S : 19;
+
+if (!name.startsWith(SHEET_PREFIX)) return;
+
+var r = e.range, row = r.getRow(), col = r.getColumn();
+if (row < FIRST_ROW || col !== COL_S) return;
+
+var newVal = String(r.getDisplayValue() || '').trim();
+var oldVal = (typeof e.oldValue !== 'undefined') ? String(e.oldValue) : '';
+
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.handleSEdit === 'function') {
+WEEKCORE.handleSEdit(sh, row, newVal, {
+oldValue: oldVal,
+isUnder15: (typeof WEEKCORE.isUnder15 === 'function') ? WEEKCORE.isUnder15(sh) : false
+});
+}
+} catch (err) {
+try { SpreadsheetApp.getUi().alert("altLeaveHandler 오류", String(err), SpreadsheetApp.getUi().ButtonSet.OK); } catch (_) {}
+}
+}

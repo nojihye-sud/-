@@ -1,0 +1,507 @@
+/*******************************************************
+* weekQuotaCore.gs ✅ 최종본 (모달1회 가드/연쇄onEdit 차단)
+* - 주간 휴무 2.0일 관리(정상휴무+대체휴무, 휴일대체발생 제외)
+* - DocumentCache + ScriptCache 로 모달 전역 1회 가드
+* - alert_ui.html 있으면 HTML 모달, 없으면 기본 Ui.alert 사용
+* - 구조/기능 변경 없음 (검증·한도·자동보정 동일)
+*******************************************************/
+if (typeof WEEKCORE === 'undefined') {
+var WEEKCORE = (function () {
+
+// ===== 전역 가드/유틸
+var EDIT_LOCK_SEC = 3;
+var GLOBAL_ALERT_KEY = 'WK_ANY_ALERT';
+function popOnce_(key, sec) {
+sec = sec || 3;
+try { var sc = CacheService.getScriptCache(); if (sc.get(key)) return false; sc.put(key, '1', sec); } catch (_){}
+try { var dc = CacheService.getDocumentCache(); if (dc && dc.get(key)) return false; if (dc) dc.put(key, '1', sec); } catch (_){}
+return true;
+}
+function alertOnceGlobal_(title, body, sec) {
+sec = sec || 3;
+try { var dc = CacheService.getDocumentCache(); if (dc && dc.get(GLOBAL_ALERT_KEY)) return false; if (dc) dc.put(GLOBAL_ALERT_KEY, '1', sec); } catch (_){}
+try {
+var html = HtmlService.createTemplateFromFile('alert_ui');
+html.alertTitle = title;
+html.alertBody = body;
+var out = html.evaluate().setWidth(460).setHeight(320);
+SpreadsheetApp.getUi().showModalDialog(out, "⚠ 시스템 경고");
+} catch (e) {
+try { SpreadsheetApp.getUi().alert(title, body, SpreadsheetApp.getUi().ButtonSet.OK); } catch (_){}
+}
+return true;
+}
+function toast(msg){ try { SpreadsheetApp.getActive().toast(msg); } catch (_){ } }
+function acquireEditLock(sh, row, col, sec){
+try {
+var c = CacheService.getDocumentCache();
+if (!c) return true;
+var key = 'WK_EDIT_' + sh.getSheetId() + '_' + row + '_' + col;
+if (c.get(key)) return false;
+c.put(key, '1', sec || EDIT_LOCK_SEC);
+return true;
+} catch(_){ return true; }
+}
+function _num(txt){ var m = String(txt || '').match(/\d+/); return m ? Number(m[0]) : null; }
+function readHours(v){
+if (v === '' || v == null) return 0;
+if (typeof v === 'number') return v;
+v = String(v).trim();
+var m = /^(\d{1,2}):(\d{2})$/.exec(v);
+if (m) return parseInt(m[1],10) + parseInt(m[2],10)/60;
+var f = parseFloat(v);
+return isNaN(f) ? 0 : f;
+}
+function weekBounds(d){
+var s = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+if ((typeof ATT_CFG !== 'undefined' ? ATT_CFG.WEEK_START : 'MON') === 'SUN') s.setDate(s.getDate() - s.getDay());
+else s.setDate(s.getDate() - ((s.getDay()+6)%7)); // MON
+var e = new Date(s); e.setDate(s.getDate()+6);
+return [s,e];
+}
+
+// ===== 직원명단/근무현황 설정(원본 유지)
+var EMP_CFG = (typeof EMP_CFG !== 'undefined') ? EMP_CFG : {
+SHEET_NAME: '직원명단', NAME_COL: 2, DAILY_HOURS_COL: 12, WEEKLY_HOURS_COL: 14
+};
+var CFG = {
+SHEET_PREFIX: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.SHEET_PREFIX : '근무현황'),
+FIRST_ROW: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.FIRST_ROW : 30),
+COL_DATE: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.COL_DATE : 2),
+COL_HOLIDAY: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.COL_HOLIDAY : 14),
+COL_S: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.COL_HOLI_OCCUR:19),
+COL_W: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.COL_LEAVE :23),
+COL_TOTAL: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.COL_TOTAL :27),
+HEADER_YEAR_A1: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.HEADER_YEAR_A1 : 'B5'),
+HEADER_MONTH_A1:(typeof ATT_CFG !== 'undefined' ? ATT_CFG.HEADER_MONTH_A1: 'I5'),
+POP_GUARD_SEC: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.POP_GUARD_SEC : 3),
+WEEK_START: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.WEEK_START : 'MON'),
+S_LIMIT_RX: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.S_OCCUR_LIMIT_RX: /(대체\s*휴무\s*발생|대체\s*반차\s*발생)/i),
+S_UNLIMITED_RX: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.S_OCCUR_UNLIMITED_RX: /휴일\s*대체\s*발생/i),
+BLOCKED_W_RX: (typeof ATT_CFG !== 'undefined' ? ATT_CFG.BLOCKED_RX :
+/^(연차(\s*[\(\[（［]\s*반차\s*[\)\]）］])?|휴일대체|휴일\s*[\(\[（［]\s*반차\s*[\)\]）］])$/i)
+};
+
+// ===== 전역 헬퍼 브리지(폴백 안전)
+function stdDailyHoursBridge_(sh){
+if (typeof ATT_HELPERS !== 'undefined' && typeof ATT_HELPERS.stdDailyHours === 'function') return ATT_HELPERS.stdDailyHours(sh);
+return 8;
+}
+function isUnder15hBridge_(sh){
+if (typeof ATT_HELPERS !== 'undefined' && typeof ATT_HELPERS.isUnder15h === 'function') return ATT_HELPERS.isUnder15h(sh);
+return false;
+}
+function isHolidayRowBridge_(sh,row){
+if (typeof ATT_HELPERS !== 'undefined' && typeof ATT_HELPERS.isHolidayRow === 'function') return ATT_HELPERS.isHolidayRow(sh,row);
+try {
+var arr = sh.getRange(row, CFG.COL_HOLIDAY, 1, 5).getDisplayValues()[0];
+return arr.some(function(v){ return String(v||'').trim().length > 0; });
+} catch(_) { return false; }
+}
+
+// ===== 상단 잔여 읽기(원본 위치 유지)
+function _isPTSheet_(sh){ return /^근무현황_?PT/i.test(sh.getName()); }
+function _readRemain_(sh, kind){
+var isPT = _isPTSheet_(sh);
+var rng = null;
+if (kind==='annual'){ if (isPT) return null; rng = sh.getRange('B19:D20'); }
+else if (kind==='alt'){ if (isPT) return null; rng = sh.getRange('E19:G20'); }
+else if (kind==='holi'){ rng = isPT ? sh.getRange('K19:M20') : sh.getRange('H19:J20'); }
+else if (kind==='comp'){ if (isPT) return null; rng = sh.getRange('K19:M20'); }
+if (!rng) return null;
+
+var vals = rng.getDisplayValues();
+for (var r=0;r<vals.length;r++){
+for (var c=0;c<vals[r].length;c++){
+var txt = String(vals[r][c]||'').trim();
+if (!txt) continue;
+var m = txt.match(/-?\d+(\.\d+)?/);
+if (m){ var num = parseFloat(m[0]); if (!isNaN(num)) return num; }
+}
+}
+return null;
+}
+
+// ===== 주 컨텍스트
+function getWeekContext(sh,row){
+var yy = _num(sh.getRange(CFG.HEADER_YEAR_A1).getDisplayValue());
+var mm = _num(sh.getRange(CFG.HEADER_MONTH_A1).getDisplayValue());
+var dd = _num(sh.getRange(row, CFG.COL_DATE).getDisplayValue());
+if (!yy || !mm || !dd) return null;
+
+var base = new Date(yy, mm-1, dd);
+var wb = weekBounds(base), ws=wb[0], we=wb[1];
+
+var first = CFG.FIRST_ROW;
+var last = Math.min(sh.getLastRow(), first+120);
+if (last < first) return null;
+
+var dateVals = sh.getRange(first, CFG.COL_DATE, last-first+1,1).getDisplayValues();
+var sVals = sh.getRange(first, CFG.COL_S, last-first+1,1).getDisplayValues();
+var wVals = sh.getRange(first, CFG.COL_W, last-first+1,1).getDisplayValues();
+
+var weekRows = [], rest=0, alt=0;
+for (var i=0;i<dateVals.length;i++){
+var dNum = _num(dateVals[i][0]); if (!dNum) continue;
+var d = new Date(yy, mm-1, dNum);
+if (d<ws || d>we) continue;
+var absR = first+i; weekRows.push(absR);
+
+var wtxt = String(wVals[i][0]||'').trim();
+if (/^정상휴무$/i.test(wtxt)) rest += 1;
+else if (/^정상\(반차\)$/i.test(wtxt) || /^정상\(0\.?5\)$/i.test(wtxt)) rest += 0.5;
+
+var stxt = String(sVals[i][0]||'').trim();
+if (!stxt) continue;
+if (CFG.S_UNLIMITED_RX.test(stxt)) { /* 제외 */ }
+else if (CFG.S_LIMIT_RX.test(stxt)) alt += /반차/.test(stxt) ? 0.5 : 1;
+}
+return { sheet:sh, weekRows:weekRows, rest:rest, alt:alt, total:rest+alt, weekStart:ws, weekEnd:we };
+}
+
+// ===== 기여도
+function contribFromW(v){
+v = String(v||'').trim();
+if (/^정상휴무$/i.test(v)) return 1;
+if (/^정상\(반차\)$/i.test(v) || /^정상\(0\.?5\)$/i.test(v)) return 0.5;
+return 0;
+}
+function contribFromS(v){
+v = String(v||'').trim();
+if (CFG.S_UNLIMITED_RX.test(v)) return 0;
+if (/대체\s*반차\s*발생/i.test(v)) return 0.5;
+if (/대체\s*휴무\s*발생/i.test(v)) return 1;
+return 0;
+}
+
+// ===== 같은 주 S 회수(연쇄 onEdit 차단)
+function freeAltInWeek(sh, ctx, need, excludeRow, withToast){
+var dp = PropertiesService.getDocumentProperties();
+dp.setProperty('WK_SKIP', '1');
+var freed=0;
+try {
+for (var i=ctx.weekRows.length-1; i>=0 && need>1e-9; i--){
+var absR = ctx.weekRows[i];
+if (absR===excludeRow) continue;
+var c = sh.getRange(absR, CFG.COL_S);
+var v = String(c.getDisplayValue()||'').trim();
+if (CFG.S_UNLIMITED_RX.test(v)) continue;
+if (!CFG.S_LIMIT_RX.test(v)) continue;
+var credit = /반차/.test(v) ? 0.5 : 1;
+c.clearContent(); // onEdit → WK_SKIP로 무시
+need -= credit; freed += credit;
+}
+if (withToast && freed>0) toast("이미 입력돼 있던 ‘해당 휴일 발생칸’ " + freed + "일분을 정리했습니다.");
+} catch(e) {
+console.error("freeAltInWeek error:", e);
+} finally {
+dp.deleteProperty('WK_SKIP');
+}
+return { ok: need<=1e-9, freedUnits: freed };
+}
+
+// ===== 같은 날짜 중복(S/W 동시) 정리
+function clearSIfW(sh,row,showAlert){
+var sCell = sh.getRange(row, CFG.COL_S);
+var sVal = String(sCell.getDisplayValue()||'').trim();
+if (!sVal) return;
+if (showAlert && popOnce_('WK_POP_DUP_S_W_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("⚠ 같은 날짜에 휴일이 2개가 입력되어 있습니다.",
+"이 날짜에는 이미 ‘해당 휴일 발생칸’에 [" + sVal + "] 이(가) 들어 있어서\n‘해당 휴일 사용칸’과 동시에 둘 다 사용할 수 없습니다.\n👉 ‘해당 휴일 발생칸’을 삭제하고 진행할게요.");
+}
+var dp = PropertiesService.getDocumentProperties();
+try { dp.setProperty('WK_SKIP', '1'); sCell.clearContent(); }
+finally { dp.deleteProperty('WK_SKIP'); }
+toast("중복된 ‘해당 휴일 발생칸’을 정리했어요.");
+}
+
+// ===== 고정휴무 2.0 우선
+function require2DaysFirst(baseTotal, sh, val){
+if (baseTotal >= 2 - 1e-9) return true;
+if (/^정상휴무$/i.test(val) || /^정상\(반차\)$/i.test(val) || /^정상\(0\.?5\)$/i.test(val)) return true;
+if (popOnce_('WK_POP_2DAYS_FIRST_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("📅 주 2일 고정휴무가 먼저입니다.",
+"이번 주에는 아직 ‘정상휴무’로 확보된 휴무가 2일이 안 됩니다.\n연차, 휴일대체, 보상/초과 휴무는 고정휴무 2일을 먼저 채운 뒤에 사용해 주세요.\n👉 먼저 ‘해당 휴일 사용칸’에 정상휴무를 넣어 주세요.");
+}
+toast("주 2일 고정휴무를 먼저 채워야 이 종류의 휴무를 쓸 수 있어요.");
+return false;
+}
+
+// ===== W열 편집
+function handleWEdit(sh,row,val,opts){
+var dp = PropertiesService.getDocumentProperties();
+dp.setProperty('WK_SKIP', '1');
+try {
+opts = opts || {};
+if (!acquireEditLock(sh,row,'W',2)) return;
+
+var isUnder15 = (typeof opts.isUnder15 === 'boolean') ? opts.isUnder15 : isUnder15hBridge_(sh);
+var oldVal = (typeof opts.oldValue !== 'undefined' && opts.oldValue !== null) ? String(opts.oldValue).trim() : '';
+if (!val) return;
+
+var ctx = getWeekContext(sh,row); if (!ctx) return;
+var hours = readHours(sh.getRange(row, CFG.COL_TOTAL).getDisplayValue());
+var stdH = stdDailyHoursBridge_(sh);
+var isPT = _isPTSheet_(sh);
+
+// A) 근무가 있는 날 1일짜리 정상휴무 금지
+if (hours > 0 && /^정상휴무$/i.test(val)) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_WORKDAY_FULLBAN_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("근무시간이 있는 날에는 1일짜리 휴무를 쓸 수 없습니다.",
+"이 날은 근무시간이 " + hours.toFixed(2) + "h 기록돼 있어 1일짜리 휴무로 처리하면 안 됩니다.\n👉 필요하면 ‘정상(반차)’로 바꿔 주세요.");
+}
+toast("근무가 있는 날이라 1일짜리 휴무를 삭제했어요.");
+return;
+}
+
+// B) 반차 최소시간 미달
+if (hours > 0 && /^정상\(반차\)$/i.test(val)) {
+if (hours + 1e-9 < (stdH / 2)) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_HALF_TOO_SHORT_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("반차 조건이 맞지 않습니다.",
+"이 날 실제 근무시간이 " + hours.toFixed(2) + "h 이라 반차로 보기 어렵습니다.\n👉 출근·퇴근·휴게시간을 확인해 주세요.");
+}
+toast("반차 조건이 안 맞아서 되돌렸어요.");
+return;
+}
+}
+
+// 같은 날짜 S 먼저 지움
+clearSIfW(sh,row,true);
+
+// 잔여 체크
+if (/연차/i.test(val)) {
+var remainAn = _readRemain_(sh,'annual');
+if (remainAn !== null && remainAn <= 0) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_NO_ANNUAL_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("연차 잔여일이 없습니다.","시트 상단 연차 잔여가 0이라 사용 불가합니다.");
+}
+toast("연차 잔여가 0이라 입력을 되돌렸어요.");
+return;
+}
+}
+if (/^대체휴무$/i.test(val) || /^대체\(반차\)$/i.test(val)) {
+var remainAlt = _readRemain_(sh,'alt');
+if (remainAlt !== null && remainAlt <= 0) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_NO_ALT_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("대체휴무 잔여일이 없습니다.","상단 잔여가 0이라 사용할 수 없습니다.");
+}
+toast("대체휴무 잔여가 0이라 삭제했어요.");
+return;
+}
+}
+if (/(휴일대체|휴일\(반차\))/i.test(val)) {
+var remainH = _readRemain_(sh,'holi');
+if (remainH !== null && remainH <= 0) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_NO_HOLI_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("휴일대체 잔여일이 없습니다.","상단 휴일대체 잔여가 0이라 사용할 수 없습니다.");
+}
+toast("휴일대체 잔여가 0이라 삭제했어요.");
+return;
+}
+}
+if (!isPT && (/^보상휴무$/i.test(val) || /^보상\(반차\)$/i.test(val) || /^초과휴무$/i.test(val))) {
+var remainComp = _readRemain_(sh,'comp');
+if (remainComp !== null && remainComp <= 0) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_NO_COMP_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("보상/초과 휴무 잔여일이 없습니다.","상단 보상/초과 잔여 0이라 사용 불가합니다.");
+}
+toast("보상/초과 잔여가 0이라 삭제했어요.");
+return;
+}
+}
+
+// 15h 미만 → 휴일대체/휴일(반차) 금지
+if (isUnder15 && /(휴일대체|휴일\(반차\))/i.test(val)) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_POP_UNDER15_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 휴일대체 사용 불가 대상자",
+"이 근로자는 주 15시간 미만(초단시간)이라 ‘휴일대체/휴일(반차)’는 사용할 수 없습니다.\n👉 근로계약서의 주 소정근로시간을 확인해 주세요.");
+}
+toast("허용되지 않은 휴일종류여서 삭제했습니다.");
+return;
+}
+
+// 공휴일 금지 휴무
+if (isHolidayRowBridge_(sh,row) && CFG.BLOCKED_W_RX.test(val)) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_BLOCKED_ON_HOLI_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("🚫 공휴일에는 이 휴무를 쓸 수 없어요.",
+"공휴일에는 아래 휴무는 사용할 수 없습니다.\n• 연차 / 연차(반차)\n• 휴일대체 / 휴일(반차)\n\n다른 휴무로 다시 선택해 주세요.");
+}
+toast("공휴일 금지 휴무여서 삭제했습니다.");
+return;
+}
+
+// 주 한도(2.0) 체크
+var baseTotal = ctx.total - contribFromW(val);
+if (baseTotal < 0) baseTotal = 0;
+if (oldVal) baseTotal += contribFromW(oldVal);
+
+if (!require2DaysFirst(baseTotal, sh, val)) {
+sh.getRange(row, CFG.COL_W).clearContent();
+return;
+}
+
+var add = contribFromW(val);
+if (add <= 0) return;
+
+var after = baseTotal + add;
+if (after <= 2 + 1e-9) { toast("이번 주 정상휴무 합계: " + after + "일"); return; }
+
+var need = after - 2.0;
+var freed = freeAltInWeek(sh, ctx, need, row, true);
+if (!freed.ok) {
+sh.getRange(row, CFG.COL_W).clearContent();
+if (popOnce_('WK_POP_WEEK_OVER_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("📅 주 휴무 한도를 초과합니다.","이번 주에는 이미 정상휴무/대체휴무가 2일 확보돼 있어 추가로 정상휴무를 넣을 수 없습니다.");
+}
+toast("이번 주 한도를 넘어서 입력을 되돌렸어요.");
+} else {
+toast("이미 입력돼 있던 대체휴무를 정리해서 정상휴무를 반영했어요.");
+}
+} finally {
+dp.deleteProperty('WK_SKIP');
+}
+}
+
+// ===== S열 편집
+function handleSEdit(sh,row,val,opts){
+var dp = PropertiesService.getDocumentProperties();
+dp.setProperty('WK_SKIP', '1');
+try {
+opts = opts || {};
+if (!acquireEditLock(sh,row,'S',2)) return;
+
+var isUnder15 = (typeof opts.isUnder15 === 'boolean') ? opts.isUnder15 : isUnder15hBridge_(sh);
+var oldVal = (typeof opts.oldValue !== 'undefined' && opts.oldValue !== null) ? String(opts.oldValue).trim() : '';
+if (!val) return;
+
+var isHolAlt = /휴일\s*대체\s*발생/i.test(val);
+var isAltDay = /대체\s*휴무\s*발생/i.test(val);
+var isAltHalf= /대체\s*반차\s*발생/i.test(val);
+
+var isHoliday = isHolidayRowBridge_(sh,row);
+var hours = readHours(sh.getRange(row, CFG.COL_TOTAL).getDisplayValue());
+var needH = stdDailyHoursBridge_(sh);
+
+if (isHolAlt && !isHoliday) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_POP_HOLI_ONLY_GLOBAL', 4)) {
+alertOnceGlobal_("🚫 휴일대체발생은 공휴일에만 가능합니다.","이 날짜는 공휴일이 아니므로 ‘휴일대체발생’을 넣을 수 없습니다.");
+}
+toast("공휴일이 아니라서 ‘휴일대체발생’을 삭제했습니다. (보조체크)");
+return;
+}
+if (isHolAlt && hours <= 0) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_POP_HOLI_NEEDH_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 휴일대체발생을 만들 수 없습니다.","공휴일에 실제로 근무한 날만 ‘휴일대체발생’으로 1일을 만들 수 있습니다.");
+}
+toast("근무가 없어서 ‘휴일대체발생’을 삭제했습니다.");
+return;
+}
+if (isHolAlt && hours + 1e-9 < needH) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_POP_HOLI_NEEDH_S' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 휴일대체발생 조건 미충족",
+"‘휴일대체발생’은 공휴일에 소정근로시간(" + needH + "h) 이상 근무했을 때만 1일로 인정됩니다.\n4~7h 근무는 ‘대체반차발생’을 사용하세요.");
+}
+toast("근무시간이 기준보다 적어서 ‘휴일대체발생’을 삭제했습니다.");
+return;
+}
+if (isHoliday && (isAltDay || isAltHalf)) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_HOLI_ONLY_S_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("🚫 공휴일에는 ‘휴일대체발생’만 입력 가능합니다.","공휴일에는 ‘대체휴무발생/대체반차발생’을 넣을 수 없습니다.");
+}
+toast("공휴일에는 ‘휴일대체발생’만 쓸 수 있어서 되돌렸어요.");
+return;
+}
+if (isAltHalf && hours + 1e-9 < 4) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_HALF_NEED4H_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 대체(반차) 발생 조건 미충족","대체반차를 만들려면 실제 근무시간이 최소 4h 이상이어야 합니다.");
+}
+toast("근무 4h 미만이라 대체(반차)를 삭제했어요.");
+return;
+}
+if (isAltDay && hours + 1e-9 < needH) {
+if (hours + 1e-9 < 4) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_ALTDAY_NEEDH_'+sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 대체휴무발생 조건 미충족",
+"1일짜리 대체휴무를 만들려면 실제 근무시간이 " + needH + "h 이상이어야 합니다.\n4h 이상 근무 시 ‘대체반차발생’을 사용해 주세요.");
+}
+toast("근무시간이 부족해서 대체휴무를 삭제했어요.");
+return;
+}
+// 반차 전환 여부 묻기
+var ui = SpreadsheetApp.getUi();
+var resp = ui.alert(
+"근무시간이 기준보다 적습니다.",
+"이 날 근무시간은 " + hours.toFixed(2) + "h, 계약(일) 근로시간은 " + needH.toFixed(2) + "h 입니다.\n\n▶ ‘예’ = 반차(0.5)로 전환\n▶ ‘아니오’ = 1일 유지",
+ui.ButtonSet.YES_NO
+);
+if (resp == ui.Button.YES) {
+sh.getRange(row, CFG.COL_S).setValue("대체반차발생"); // onEdit → WK_SKIP로 무시
+toast("근무시간이 기준보다 적어서 ‘대체반차발생’으로 전환했어요.");
+return;
+} else {
+toast("기준보다 적게 근무했지만 1일로 유지했습니다.");
+}
+}
+if (isHolAlt && isUnder15) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_POP_UNDER15_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("❗ 휴일대체발생 불가 대상자입니다.",
+"주 15시간 미만 근로자는 공휴일 유급휴무 및 ‘휴일대체발생’을 부여하지 않습니다.\n👉 근로계약서의 소정근로시간을 확인해 주세요.");
+}
+toast("계약 시간 기준으로 허용되지 않아 삭제했습니다.");
+return;
+}
+
+var ctx = getWeekContext(sh,row); if (!ctx) return;
+var baseTotal = ctx.total - contribFromS(val); if (baseTotal < 0) baseTotal = 0;
+if (oldVal) baseTotal += contribFromS(oldVal);
+
+var add = contribFromS(val);
+if (add > 0) {
+var after = baseTotal + add;
+if (after <= 2 + 1e-9) { toast("이번 주 휴무 합계: " + after + "일 (대체휴무 포함)"); return; }
+var need = after - 2.0;
+var freed = freeAltInWeek(sh, ctx, need, row, true);
+if (!freed.ok) {
+sh.getRange(row, CFG.COL_S).clearContent();
+if (popOnce_('WK_POP_WEEK_OVER_' + sh.getSheetId(), CFG.POP_GUARD_SEC)) {
+alertOnceGlobal_("📅 주 휴무 한도를 초과합니다.","이번 주에는 이미 정상휴무/대체휴무가 2일 확보돼 있어 대체휴무를 더 만들 수 없습니다.");
+}
+toast("이번 주 한도를 넘어서 입력을 되돌렸어요.");
+} else {
+toast("기존에 있던 대체휴무를 정리해서 입력을 반영했어요.");
+}
+}
+} finally {
+dp.deleteProperty('WK_SKIP');
+}
+}
+
+// ===== export
+return {
+CFG: CFG, EMP_CFG: EMP_CFG,
+toast: toast, readHours: readHours,
+handleWEdit: handleWEdit, handleSEdit: handleSEdit,
+getWeekContext: getWeekContext,
+clearSIfW: clearSIfW,
+isHolidayRow: isHolidayRowBridge_,
+stdDailyHours: stdDailyHoursBridge_,
+isUnder15: isUnder15hBridge_
+};
+})();
+}

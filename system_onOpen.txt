@@ -1,0 +1,49 @@
+/************************************************************
+ * system_menu.gs  ✅ (메뉴/권한/트리거 재설치 · 최소 안정본)
+ * - 구조/기능/트리거 변경 없음. 메뉴만 제공.
+ * - onOpen()에서 항상 메뉴만 등록.
+ ************************************************************/
+
+function registerSystemMenu_() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('⚙️ 시스템 자동화 설정')
+    .addItem('권한 승인', 'showAuthAndInstallDialog_')   // 간단 다이얼로그
+    .addSeparator()
+    .addItem('트리거 재설치', 'installAllFinalTriggers')
+    .addItem('트리거 목록 보기', 'listAllTriggers_')
+    .addItem('트리거 전체 삭제', 'deleteAllTriggers_')
+    .addToUi();
+}
+
+function onOpen() {
+  try { registerSystemMenu_(); } catch (e) { Logger.log(e); }
+}
+
+/** ====== 트리거 도우미 ====== */
+function listAllTriggers_() {
+  const trigs = ScriptApp.getProjectTriggers();
+  const lines = trigs.map(t => `• ${t.getHandlerFunction()} [${t.getEventType()}]`);
+  SpreadsheetApp.getUi().alert('트리거 현황', lines.join('\n') || '설치된 트리거 없음', SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function deleteAllTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
+  SpreadsheetApp.getUi().alert('모든 프로젝트 트리거를 삭제했습니다.');
+}
+
+/** ====== 권한 승인(최소) ======
+ * - Session.getActiveUser() 같은 민감 권한 호출 안 함
+ * - Drive/Calendar 접근은 사용자가 이미 가진 트리거 설치/실행 시점에 승인됨
+ */
+function showAuthAndInstallDialog_() {
+  const ui = SpreadsheetApp.getUi();
+  const res = ui.alert(
+    '권한 승인',
+    '다음 단계에서 Google이 권한을 요청할 수 있습니다.\n[확인]을 누르면 “트리거 재설치”가 즉시 실행됩니다.',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (res !== ui.Button.OK) return;
+
+  installAllFinalTriggers();
+  ui.alert('완료', '트리거 재설치를 마쳤습니다.\n메뉴의 [트리거 목록 보기]로 상태를 확인하세요.', ui.ButtonSet.OK);
+}

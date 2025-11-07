@@ -1,0 +1,90 @@
+/****************************************************
+* onEditRelay.gs (화이트리스트/이름 자동채움)
+* - S30:V60 / W30:Z60 값 화이트리스트
+* - F11:Q12 이름 입력 시 스타일(회색/이탤릭→굵게) 및
+* 직원명단→근무현황 자동 채움(기존 함수 호출)을
+* WK_SKIP 가드로 안전하게 수행
+****************************************************/
+function __normalizeChoice__(s) {
+s = String(s == null ? "" : s);
+s = s.replace(/[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000]/g, " "); // 비가시 공백
+return s.trim().replace(/\s+/g, " ");
+}
+const ALLOWED_S = ["휴일대체발생","대체휴무발생","대체반차발생",""].map(__normalizeChoice__);
+const ALLOWED_W = [
+"정상휴무","정상(반차)","연차","연차(반차)","대체휴무","대체(반차)",
+"휴일대체","휴일(반차)","보상휴무","보상(반차)","기타휴가","기타(반차)",""
+].map(__normalizeChoice__);
+
+function __withSkip__(fn) {
+const dp = PropertiesService.getDocumentProperties();
+const prev = dp.getProperty('WK_SKIP');
+try { dp.setProperty('WK_SKIP', '1'); return fn(); }
+finally { (prev === null || prev === undefined) ? dp.deleteProperty('WK_SKIP') : dp.setProperty('WK_SKIP', prev); }
+}
+
+function onEditRelay(e) {
+try {
+if (!e || !e.range || !e.range.getSheet) return;
+
+const dp = PropertiesService.getDocumentProperties();
+if (dp.getProperty('WK_SKIP') === '1') return;
+
+const sh = e.range.getSheet();
+const name = sh.getName();
+if (!/^근무현황_/.test(name) && !/^근무현황_PT/.test(name)) return;
+
+const r = e.range, nRows = r.getNumRows(), nCols = r.getNumColumns();
+
+// 1) S30:V60 / W30:Z60 단일 셀 편집만 화이트리스트로 제한
+if (nRows === 1 && nCols === 1) {
+const row = r.getRow(), col = r.getColumn();
+const val = __normalizeChoice__(r.getDisplayValue());
+
+const inSBlock = row >= 30 && row <= 60 && col >= 19 && col <= 22;
+if (inSBlock && !ALLOWED_S.includes(val)) {
+__withSkip__(() => r.clearContent());
+SpreadsheetApp.getActive().toast("허용되지 않은 발생유형이라 지웠어요.", "근무현황", 3);
+return;
+}
+const inWBlock = row >= 30 && row <= 60 && col >= 23 && col <= 26;
+if (inWBlock && !ALLOWED_W.includes(val)) {
+__withSkip__(() => r.clearContent());
+SpreadsheetApp.getActive().toast("허용되지 않은 휴무유형이라 지웠어요.", "근무현황", 3);
+return;
+}
+}
+
+// 2) 이름칸(F11:Q12) 입력 시 스타일/자동채움
+const NAME_RANGE_A1 = "F11:Q12";
+const PH = { NAME: '근무자 이름을 입력해주세요' };
+const trgRange = sh.getRange(NAME_RANGE_A1);
+const masterName = (trgRange.getMergedRanges()[0] || trgRange); // 병합/비병합 모두 대응
+const edited = (e.range.getMergedRanges()[0] || e.range);
+
+const editedInName =
+edited.getRow() >= masterName.getRow() &&
+edited.getLastRow()<= masterName.getLastRow()&&
+edited.getColumn() >= masterName.getColumn() &&
+edited.getLastColumn() <= masterName.getLastColumn();
+
+if (editedInName) {
+const v = String(masterName.getDisplayValue()).trim();
+const isPlaceholder = (v === "" || v === PH.NAME);
+
+masterName
+.setFontSize(isPlaceholder ? 8 : 10)
+.setFontWeight(isPlaceholder ? "normal" : "bold")
+.setFontStyle(isPlaceholder ? "italic" : "normal")
+.setFontColor(isPlaceholder ? "#9AA0A6" : "#000000")
+.setHorizontalAlignment("center");
+
+// 직원명단 → 근무현황 자동 채우기 (사용자 기존 함수가 있을 때만)
+if (typeof handleTimesheetAutofillFromStaff_ === "function") {
+__withSkip__(function(){ handleTimesheetAutofillFromStaff_(sh); });
+}
+}
+} catch (err) {
+try { Logger.log("onEditRelay error: " + err); } catch (_){}
+}
+}

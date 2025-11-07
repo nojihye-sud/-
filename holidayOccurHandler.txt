@@ -1,0 +1,79 @@
+/*******************************************************
+* holidayOccurHandler.gs (S열 보조 차단)
+* - 공휴일 아님 + ‘휴일대체발생’ → 조용히 삭제(토스트만)
+* - 근무시간 0h + ‘휴일대체발생’ → 조용히 삭제(토스트만)
+* - 그 외는 WEEKCORE.handleSEdit에 위임
+*******************************************************/
+function holidayOccurHandler(e) {
+try {
+if (!e || !e.range || !e.range.getSheet) return;
+
+var dp = PropertiesService.getDocumentProperties();
+if (dp.getProperty('WK_SKIP') === '1') return;
+
+var sh = e.range.getSheet();
+var name = sh.getName() || "";
+
+var CFG = (typeof WEEKCORE !== 'undefined' && WEEKCORE.CFG) ? WEEKCORE.CFG : {};
+var SHEET_PREFIX = (CFG.SHEET_PREFIX || '근무현황');
+var FIRST_ROW = (CFG.FIRST_ROW || 30);
+var COL_S = (CFG.COL_S || 19);
+var COL_TOTAL = (CFG.COL_TOTAL || 27);
+
+if (!name.startsWith(SHEET_PREFIX)) return;
+
+var r = e.range, row = r.getRow(), col = r.getColumn();
+if (row < FIRST_ROW || col !== COL_S) return;
+
+var val = String(r.getDisplayValue() || '').trim();
+var oldVal = (typeof e.oldValue !== 'undefined') ? String(e.oldValue) : null;
+
+var isHolidayRow = function(shObj, rIdx) {
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.isHolidayRow === 'function') return WEEKCORE.isHolidayRow(shObj, rIdx);
+var COL_HOLIDAY = (CFG.COL_HOLIDAY || 14);
+try {
+var arr = shObj.getRange(rIdx, COL_HOLIDAY, 1, 5).getDisplayValues()[0];
+return arr.some(function (v) { return String(v || '').trim().length > 0; });
+} catch (_) { return false; }
+};
+var readHours = function(txt) {
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.readHours === 'function') return WEEKCORE.readHours(txt);
+if (txt === '' || txt == null) return 0;
+if (typeof txt === 'number') return txt;
+txt = String(txt).trim();
+var m = /^(\d{1,2}):(\d{2})$/.exec(txt);
+if (m) return parseInt(m[1],10) + parseInt(m[2],10)/60;
+var f = parseFloat(txt);
+return isNaN(f) ? 0 : f;
+};
+
+// 보조 차단 ①: 공휴일 아님 + ‘휴일대체발생’
+if (/휴일\s*대체\s*발생/i.test(val) && !isHolidayRow(sh, row)) {
+try { dp.setProperty('WK_SKIP', '1'); sh.getRange(row, COL_S).clearContent(); }
+finally { dp.deleteProperty('WK_SKIP'); }
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.toast === 'function') WEEKCORE.toast("공휴일이 아니라서 ‘휴일대체발생’을 삭제했습니다. (보조체크)");
+return;
+}
+
+// 보조 차단 ②: 근무시간 0h + ‘휴일대체발생’
+if (/휴일\s*대체\s*발생/i.test(val)) {
+var hours = readHours(sh.getRange(row, COL_TOTAL).getDisplayValue());
+if (hours <= 0) {
+try { dp.setProperty('WK_SKIP', '1'); sh.getRange(row, COL_S).clearContent(); }
+finally { dp.deleteProperty('WK_SKIP'); }
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.toast === 'function') WEEKCORE.toast("근무시간이 없어서 ‘휴일대체발생’을 삭제했습니다. (보조체크)");
+return;
+}
+}
+
+// 통과분은 코어에 위임
+if (typeof WEEKCORE !== 'undefined' && typeof WEEKCORE.handleSEdit === 'function') {
+WEEKCORE.handleSEdit(sh, row, val, {
+oldValue: oldVal,
+isUnder15: (typeof WEEKCORE.isUnder15 === 'function') ? WEEKCORE.isUnder15(sh) : false
+});
+}
+} catch (err) {
+try { Logger.log("holidayOccurHandler error: " + err); } catch (_) {}
+}
+}

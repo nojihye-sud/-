@@ -1,0 +1,107 @@
+/*******************************************************
+ * attendanceHandler.gs (W열 전담 얇은 레이어)
+ * - 선(先)검증 위반을 1개의 모달로 묶어 표시 (전역 1회 가드)
+ * - 코어에서 추가 팝업이 뜨더라도 전역 가드로 중복 최소화
+ * - 구조/기능 변경 없음
+ *******************************************************/
+
+function attendanceHandler(e) {
+  try {
+    if (!e || !e.range || !e.range.getSheet) return;
+
+    // 코어(set/clear) 유발 onEdit 통과
+    var dp = PropertiesService.getDocumentProperties();
+    if (dp.getProperty('WK_SKIP') === '1') return;
+
+    var sh = e.range.getSheet();
+    var name = sh.getName() || "";
+    var prefix = (WEEKCORE && WEEKCORE.CFG && WEEKCORE.CFG.SHEET_PREFIX) ? WEEKCORE.CFG.SHEET_PREFIX : '근무현황';
+    if (!name.startsWith(prefix)) return;
+
+    var r = e.range, row = r.getRow(), col = r.getColumn();
+    var firstRow = (WEEKCORE && WEEKCORE.CFG && WEEKCORE.CFG.FIRST_ROW) ? WEEKCORE.CFG.FIRST_ROW : 30;
+    var colW = (WEEKCORE && WEEKCORE.CFG && WEEKCORE.CFG.COL_W) ? WEEKCORE.CFG.COL_W : 23;
+    if (row < firstRow || col !== colW) return;
+
+    var newVal = String(r.getDisplayValue() || '').trim();
+    var oldVal = (typeof e.oldValue !== 'undefined') ? String(e.oldValue) : '';
+    var colAA = (WEEKCORE && WEEKCORE.CFG && WEEKCORE.CFG.COL_TOTAL) ? WEEKCORE.CFG.COL_TOTAL : 27;
+
+    var aaDisp = sh.getRange(row, colAA).getDisplayValue();
+    var hours = WEEKCORE.readHours(aaDisp);
+    var stdH = WEEKCORE.stdDailyHours(sh);
+
+    // 선검증 위반 메시지 누적
+    var alerts = [];
+
+    // 1) 근무가 있는 날 1일짜리 정상휴무 금지
+    if (hours > 0 && /^정상휴무$/i.test(newVal)) {
+      try { dp.setProperty('WK_SKIP', '1'); sh.getRange(row, colW).clearContent(); }
+      finally { dp.deleteProperty('WK_SKIP'); }
+
+      alerts.push(
+        "근무시간이 있는 날에는 1일짜리 휴무를 쓸 수 없습니다.\n" +
+        "이 날 근무시간: " + hours.toFixed(2) + "h\n" +
+        "👉 필요하면 ‘정상(반차)’로 변경하세요."
+      );
+      WEEKCORE.toast("근무가 있는 날이라 1일짜리 휴무를 삭제했어요.");
+    }
+
+    // 2) 반차 최소시간 미달
+    if (hours > 0 && /^정상\(반차\)$/i.test(newVal)) {
+      var needHalf = (stdH / 2);
+      if (hours + 1e-9 < needHalf) {
+        try { dp.setProperty('WK_SKIP', '1'); sh.getRange(row, colW).clearContent(); }
+        finally { dp.deleteProperty('WK_SKIP'); }
+
+        alerts.push(
+          "반차 조건이 맞지 않습니다.\n" +
+          "실제 근무시간: " + hours.toFixed(2) + "h (기준: " + needHalf.toFixed(1) + "h 이상)\n" +
+          "👉 출근·퇴근·휴게시간을 확인해 주세요."
+        );
+        WEEKCORE.toast("반차 조건이 안 맞아서 되돌렸어요.");
+      }
+    }
+
+    // 위반 있으면 모달 1개로 통합 표시 후 종료
+    if (alerts.length > 0) {
+      _showBulkAlert_OneShot_("입력 확인 필요", alerts);  // ⬅︎ 전역 가드 버전
+      return;
+    }
+
+    // 나머지는 코어로 위임
+    WEEKCORE.handleWEdit(sh, row, newVal, {
+      oldValue: oldVal,
+      isUnder15: WEEKCORE.isUnder15(sh)
+    });
+
+  } catch (err) {
+    try { SpreadsheetApp.getUi().alert("attendanceHandler 오류", String(err)); } catch (_){}
+  }
+}
+
+/** 선검증 위반 모달(전역 1회 가드 + HTML 템플릿 우선) */
+function _showBulkAlert_OneShot_(title, messages) {
+  // 코어에서 쓰는 전역 키와 “의미상 동일한” 키로 맞춰 1회만 노출
+  var KEY = "WK_ANY_ALERT";
+  var SEC = 3;
+  try {
+    var sc = CacheService.getScriptCache(); if (sc.get(KEY)) return; sc.put(KEY, "1", SEC);
+  } catch (_) {}
+  try {
+    var dc = CacheService.getDocumentCache(); if (dc && dc.get(KEY)) return; if (dc) dc.put(KEY, "1", SEC);
+  } catch (_) {}
+
+  try {
+    var body = "다음 항목을 확인해 주세요:\n\n• " + messages.join("\n• ");
+    try {
+      var html = HtmlService.createTemplateFromFile('alert_ui');
+      html.alertTitle = title;
+      html.alertBody  = body.replace(/\n/g, "<br>");
+      var out = html.evaluate().setWidth(460).setHeight(320);
+      SpreadsheetApp.getUi().showModalDialog(out, "⚠ " + title);
+    } catch (e) {
+      SpreadsheetApp.getUi().alert(title, body, SpreadsheetApp.getUi().ButtonSet.OK);
+    }
+  } catch (_){}
+}

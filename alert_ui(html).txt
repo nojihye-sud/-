@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <base target="_top">
+    <style>
+      :root {
+        --minW: <?= Number(minW) ?>px;
+        --maxW: <?= Number(maxW) ?>px;
+        --minH: <?= Number(minH) ?>px;
+        --maxH: <?= Number(maxH) ?>px;
+      }
+      html, body { margin:0; padding:0; }
+      body {
+        font-family: Pretendard, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;
+        color:#15171a; background:#fff;
+      }
+      .wrap { padding: 18px 22px 22px; box-sizing:border-box; min-width:var(--minW); }
+      .title { font-size: 20px; font-weight: 800; display:flex; align-items:center; gap:10px; }
+      .badge { font-size: 22px; }
+      .box {
+        margin-top:16px; background:#f7f8fa; border-radius:12px;
+        padding:16px 18px; line-height:1.6;
+        max-height: calc(var(--maxH) - 140px); /* 버튼/패딩 제외한 최대 높이 */
+        overflow:auto; /* 내용이 길면 내부 스크롤 */
+        word-break: break-word;
+      }
+      .btns { margin-top:16px; text-align:center; }
+      button {
+        padding:10px 16px; border:none; border-radius:8px; font-weight:700; cursor:pointer;
+        background:#1666ff; color:#fff;
+      }
+      .x { position:absolute; right:10px; top:10px; border:0; background:transparent; font-size:20px; cursor:pointer; }
+    </style>
+  </head>
+  <body>
+    <button class="x" title="닫기" onclick="google.script.host.close()">×</button>
+    <div class="wrap" id="wrap">
+      <div class="title"><span class="badge">⚠</span><span id="ttl"></span></div>
+      <div class="box" id="box"><?= alertBody ?></div>
+      <div class="btns"><button onclick="google.script.host.close()">확인하고 계속하기</button></div>
+    </div>
+
+    <script>
+      (function () {
+        // 제목 텍스트는 escape해서 삽입
+        document.getElementById('ttl').textContent = <?= JSON.stringify(alertTitle) ?>;
+
+        // 내용 길이에 따라 창 크기 자동 조정
+        function autoSize() {
+          try {
+            const wrap = document.getElementById('wrap');
+            const box  = document.getElementById('box');
+
+            // 내용의 자연 높이를 먼저 확보
+            box.style.maxHeight = 'none';
+            const naturalH = wrap.offsetHeight + 24;
+
+            // 제한 범위 계산
+            const minH = Number(getComputedStyle(document.documentElement).getPropertyValue('--minH').replace('px','')) || 260;
+            const maxH = Number(getComputedStyle(document.documentElement).getPropertyValue('--maxH').replace('px','')) || 620;
+            const minW = Number(getComputedStyle(document.documentElement).getPropertyValue('--minW').replace('px','')) || 440;
+            const maxW = Number(getComputedStyle(document.documentElement).getPropertyValue('--maxW').replace('px','')) || 720;
+
+            // 세로 조정
+            const targetH = Math.max(minH, Math.min(naturalH, maxH));
+            google.script.host.setHeight(targetH);
+
+            // 내용이 최대 높이를 초과하면 내부 스크롤로 전환
+            if (naturalH > maxH) {
+              box.style.maxHeight = `calc(${maxH}px - 140px)`;
+              box.style.overflow  = 'auto';
+            } else {
+              box.style.maxHeight = 'none';
+              box.style.overflow  = 'visible';
+            }
+
+            // 가로 폭도 대략 조정 (긴 단어/연속문자 대비)
+            const bodyW = Math.max(minW, Math.min(wrap.scrollWidth + 40, maxW));
+            google.script.host.setWidth(bodyW);
+          } catch (e) {}
+        }
+
+        window.addEventListener('load', () => {
+          // 레이아웃 안정화 후 1프레임 뒤 계산
+          requestAnimationFrame(() => {
+            autoSize();
+            // 폰트 로드/이미지 등으로 레이아웃이 변하면 한 번 더 보정
+            setTimeout(autoSize, 30);
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

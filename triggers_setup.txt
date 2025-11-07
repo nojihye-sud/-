@@ -1,0 +1,196 @@
+/************************************************************
+ * triggers_setup.gs  ✅ 사본/권한 전환에도 안전한 최종본 (강화판·최적화)
+ * - 필요한 트리거만 정리/보장 (현재 스프레드시트 한정)
+ * - ❗ 함수 존재 여부 확인 후에만 트리거 설치 (ReferenceError 예방)
+ * - 옵션: 배치 보호(1분), 매일 공휴일 동기화(03:00)
+ * - ⏩ 최적화: 트리거 스냅샷 1회 조회 + Map 캐시 재사용
+ * - 🔒 중복 방지: LockService + ScriptProperties 가드로 time‑based 중복 완전 차단
+ ************************************************************/
+
+const REQUIRED_ONEDIT_HANDLERS = [
+  "onEditRelay",
+  "attendanceHandler",
+  "altLeaveHandler",
+  "holidayOccurHandler",
+  "employeeMain_onEditHandler"
+];
+
+// 옵션
+const WANT_BATCH_PROTECT = false;     // 1분 배치 보호(기본 꺼짐)
+const WANT_DAILY_HOLIDAY_SYNC = false; // ★ 기본값: 시간기반(03시) 동기화 꺼짐
+
+// 내부 키 상수
+const _PROP_DAILY_HOLI = 'DAILY_HOLI_INSTALLED';
+
+/* =============== 내부 공통: 트리거 스냅샷/캐시 =============== */
+
+function _snapshotProjectTriggers_() {
+  const ss = SpreadsheetApp.getActive();
+  const fileId = ss.getId();
+  const all = ScriptApp.getProjectTriggers();
+  const mine = all.filter(t => {
+    try { return t.getTriggerSourceId && t.getTriggerSourceId() === fileId; }
+    catch (_) { return false; }
+  });
+  const map = new Map();
+  mine.forEach(t => {
+    const type = (t.getEventType && t.getEventType()) || "";
+    const fn   = t.getHandlerFunction && t.getHandlerFunction();
+    const key  = type + "|" + fn;
+    map.set(key, t);
+  });
+  return { ss, fileId, all, mine, map };
+}
+function _key_(type, fn) { return type + "|" + fn; }
+
+/* =============== 삭제/보장 헬퍼 (스냅샷 재사용) =============== */
+
+function _deleteOnEditByHandler_(snap, fn) {
+  const key = _key_(ScriptApp.EventType.ON_EDIT, fn);
+  const t   = snap.map.get(key);
+  if (t) {
+    try { ScriptApp.deleteTrigger(t); } catch (_) {}
+    snap.map.delete(key);
+  }
+}
+function _ensureOnEditTrigger_(snap, fn) {
+  if (typeof this[fn] !== "function") return false; // 존재 확인
+  _deleteOnEditByHandler_(snap, fn);
+  ScriptApp.newTrigger(fn).forSpreadsheet(snap.ss).onEdit().create();
+  return true;
+}
+function _ensureOnOpen_syncHolidays_(snap) {
+  const key    = _key_(ScriptApp.EventType.ON_OPEN, "syncHolidays");
+  const exists = !!snap.map.get(key);
+  if (!exists && typeof syncHolidays === "function") {
+    ScriptApp.newTrigger("syncHolidays").forSpreadsheet(snap.ss).onOpen().create();
+    return true;
+  }
+  return exists;
+}
+
+/** (선택) 매일 새벽 공휴일 동기화 보장 — 중복 완전 방지(락 + 프로퍼티 가드) */
+function _ensureDailyHolidayTrigger_() {
+  if (!WANT_DAILY_HOLIDAY_SYNC) return false;
+  if (typeof syncHolidays !== "function") return false;
+
+  const sp   = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  try { lock.tryLock(5000); } catch (_) {}
+
+  try {
+    const list = ScriptApp.getProjectTriggers().filter(t => {
+      try {
+        return (t.getEventType && t.getEventType() === ScriptApp.EventType.TIME_BASED) &&
+               (t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays");
+      } catch(_) { return false; }
+    });
+    for (let i = 1; i < list.length; i++) {
+      try { ScriptApp.deleteTrigger(list[i]); } catch(_) {}
+    }
+    let exists = ScriptApp.getProjectTriggers().some(t => {
+      try {
+        return (t.getEventType && t.getEventType() === ScriptApp.EventType.TIME_BASED) &&
+               (t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays");
+      } catch(_) { return false; }
+    });
+    if (!exists && sp.getProperty(_PROP_DAILY_HOLI) !== '1') {
+      ScriptApp.newTrigger("syncHolidays").timeBased().everyDays(1).atHour(3).create();
+      sp.setProperty(_PROP_DAILY_HOLI, '1');
+      exists = true;
+    }
+    return exists;
+  } finally {
+    try { lock.releaseLock(); } catch(_) {}
+  }
+}
+
+/** (선택) 배치형 보호: 1분마다 전체 보호 재적용 */
+function _ensureBatchProtectTrigger_() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    try {
+      if (t.getHandlerFunction() === "protectTimesheet_batchApply_" &&
+          t.getEventType && t.getEventType() === ScriptApp.EventType.TIME_BASED) {
+        ScriptApp.deleteTrigger(t);
+      }
+    } catch (_) {}
+  });
+  ScriptApp.newTrigger("protectTimesheet_batchApply_").timeBased().everyMinutes(1).create();
+}
+
+/** 배치형 보호 실행 함수 (protectTimesheet_applyAll이 있으면 호출) */
+function protectTimesheet_batchApply_() {
+  if (typeof protectTimesheet_applyAll === "function") {
+    try { protectTimesheet_applyAll(); } catch(_) {}
+  }
+}
+
+/** 💣 레거시 employeeMain 트리거 완전 제거(현재 파일 한정) */
+function purgeLegacyEmployeeTriggers_() {
+  const snap = _snapshotProjectTriggers_();
+  ["employeeMain_onEdit", "employeeMain_offsheetBridge_"].forEach(fn => {
+    _deleteOnEditByHandler_(snap, fn);
+  });
+}
+
+/* =============== 메인 트리거 설치 함수 =============== */
+
+function installAllFinalTriggers() {
+  const snap = _snapshotProjectTriggers_();
+  const created = [];
+  try { purgeLegacyEmployeeTriggers_(); } catch(_){}
+  if (_ensureOnOpen_syncHolidays_(snap)) created.push("onOpen:syncHolidays");
+  const missing = [];
+  REQUIRED_ONEDIT_HANDLERS.forEach(fn => {
+    const ok = _ensureOnEditTrigger_(snap, fn);
+    if (ok) created.push("onEdit:" + fn);
+    else    missing.push(fn);
+  });
+  if (typeof protectTimesheet_onEdit === "function") {
+    if (_ensureOnEditTrigger_(snap, "protectTimesheet_onEdit")) {
+      created.push("onEdit:protectTimesheet_onEdit");
+    }
+  }
+  if (WANT_BATCH_PROTECT) {
+    _ensureBatchProtectTrigger_();
+    created.push("time:protectTimesheet_batchApply_");
+  }
+  if (WANT_DAILY_HOLIDAY_SYNC) {
+    if (_ensureDailyHolidayTrigger_()) {
+      created.push("time:syncHolidays(daily@03)");
+    }
+  } else {
+    deleteAllDailyHolidayTimeTriggers_();
+  }
+  try {
+    snap.ss.toast("트리거 재설치 완료 ✅", "installAllFinalTriggers", 5);
+    const ui = SpreadsheetApp.getUi();
+    let msg = "설치/보장된 트리거\n• " + created.join("\n• ");
+    if (missing.length) {
+      msg += "\n\n❗ 설치 생략(함수 없음)\n• " + missing.join("\n• ");
+      msg += "\n\n→ 빠진 함수명은 파일 유무/함수명 오타를 확인하세요.";
+    }
+    ui.alert("트리거 재설치 결과", msg, ui.ButtonSet.OK);
+  } catch (_) {}
+}
+
+/* =============== 기타 유틸 =============== */
+
+function deleteAllDailyHolidayTimeTriggers_() {
+  const all = ScriptApp.getProjectTriggers();
+  let del = 0;
+  all.forEach(t => {
+    try {
+      if (t.getEventType && t.getEventType() === ScriptApp.EventType.TIME_BASED &&
+          t.getHandlerFunction && t.getHandlerFunction() === "syncHolidays") {
+        ScriptApp.deleteTrigger(t);
+        del++;
+      }
+    } catch(_) {}
+  });
+  PropertiesService.getScriptProperties().deleteProperty(_PROP_DAILY_HOLI);
+  SpreadsheetApp.getActive().toast(
+    `시간기반 syncHolidays 삭제: ${del}개`,
+    "deleteAllDailyHolidayTimeTriggers_", 6
+  );
+}

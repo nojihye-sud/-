@@ -1,0 +1,15 @@
+/************************************************************
+ * system_onOpen_bridge.gs  ✅ (전역 상수 네임스페이스 격리)
+ * - 과거 파일에서 쓰던 REQUIRED_TRIGGERS_SYS 중복선언 방지
+ ************************************************************/
+
+var SYS = this.SYS || (this.SYS = {});
+if (!SYS.REQUIRED_TRIGGERS_SYS) {
+  SYS.REQUIRED_TRIGGERS_SYS = [
+    { type: 'onEdit', func: 'attendanceHandler' },
+    { type: 'onEdit', func: 'altLeaveHandler' },
+    { type: 'onEdit', func: 'holidayOccurHandler' },
+    { type: 'onEdit', func: 'onEditRelay' },
+    { type: 'onOpen', func: 'syncHolidays' },
+  ];
+}
